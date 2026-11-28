@@ -448,6 +448,41 @@ def dispatch(approval, *, api=gh_api):
     )
 
 
+def next_action(result):
+    """Describe the operator's next step from the final CLI result."""
+    observe_again = "Observe the same attempt in read-only mode using the existing journal."
+    if result.get("journal_reason"):
+        return "Check why the observation could not be saved. Preserve the existing journal."
+    if result["verification"] == "passed":
+        return "Review the tested candidate and linked HomeCI evidence."
+
+    reason = result.get("reason")
+    if reason == "wrong_workflow_dispatch":
+        return (
+            "Compare the reported dispatch identity fields with the approved binding. "
+            "If GitHub confirms the binding, observe the same attempt in read-only mode "
+            "using the existing journal."
+        )
+    if reason in {"dispatch_outcome_unknown", "run_not_observed", "run_changed_during_observation"}:
+        return observe_again
+    if reason == "attempt_incomplete":
+        return "Review the interruption record and investigate the incomplete attempt."
+    if reason == "invalid_verification_input":
+        return "Check that the task bundle and approval files are readable and valid."
+    if result.get("state") == "terminal" and (
+        reason == f"workflow_{result.get('run_conclusion')}"
+        or (reason and reason == result.get("step_failure"))
+    ):
+        return "Inspect the original run and job logs for the reported outcome."
+    if reason:
+        return "Review the reported reason and compare the evidence with the approved binding."
+    if result.get("state") in {"queued", "running"}:
+        return f"Wait for the recorded run to finish. {observe_again}"
+    if result.get("run_status") == "waiting":
+        return f"Check why the recorded run is waiting in GitHub. {observe_again}"
+    return "Review the verification result before proceeding."
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bundle", type=Path)
@@ -494,7 +529,7 @@ def main():
             time.sleep(min(remaining, 15))
     except (Refused, OSError, ValueError):
         result = {"verification": "incomplete", "reason": "invalid_verification_input"}
-    print(json.dumps(result))
+    print(json.dumps({**result, "next_action": next_action(result)}))
     if result["verification"] == "passed":
         return 0
     return 2 if "reason" in result or "journal_reason" in result else 1
