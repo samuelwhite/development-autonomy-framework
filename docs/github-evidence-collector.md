@@ -287,3 +287,32 @@ For a real draft that has merged, compare the Git tree of the merge commit
 with the tested candidate tree as a separate read-only observation. Tree
 equality cannot change the run's recorded candidate. A different tree needs
 its own validation evidence.
+
+### Observe a known one-file Python pilot run
+
+Use the private task bundle and exact Python pilot binding with the authenticated
+GitHub CLI session. The command reads the selected public candidate and private
+Forge validator via GitHub GET. It accepts the one-file
+`scripts/homeci_candidate.py` policy used by the Python pilot.
+
+```text
+python scripts/observe_homeci_python.py task.json binding.json --allow-validator OWNER/REPO --run-id RUN_ID
+```
+
+The binding pins the candidate PR, baseline, candidate, allowed path and blob.
+It also pins the Forge workflow ID, revision and bytes, the policy and trusted
+test bytes, the runner and the task digest. The task's plan digest binds those
+values together. Supply the original run ID from the operator record. The
+command checks the exact run title, one matching run in the bounded GitHub
+listing for the pinned Forge revision, attempt one, the trusted step results
+and zero artifacts.
+
+For an open draft, the command checks that DAF main still matches the baseline.
+For a merged PR, it reports whether the merge tree matches the tested candidate
+tree. If the trees differ, the observation applies only to the candidate.
+
+Exit code 0 means the observation passed, 1 means the run is pending and 2
+means the observation was blocked. Run the same read-only command to recheck
+an existing run. The result is GitHub metadata evidence and carries no
+execution authority or independent producer attestation. Keep the input files
+and output with the private operator evidence.

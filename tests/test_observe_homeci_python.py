@@ -1,0 +1,277 @@
+import base64
+import hashlib
+import json
+import sys
+from copy import deepcopy
+from pathlib import Path
+
+import pytest
+
+from daf.contract import digest
+from daf.supervised_handoff import prepare_task
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+
+import observe_homeci_python as observer  # noqa: E402
+
+DAF = "example/daf"
+FORGE = "example/private-validation"
+BASE, HEAD, VALIDATOR, MERGE, TREE = (c * 40 for c in "abcde")
+DAF_ROOT = f"/repos/{DAF}"
+FORGE_ROOT = f"/repos/{FORGE}"
+PR = f"{DAF_ROOT}/pulls/7"
+RUN = f"{FORGE_ROOT}/actions/runs/100"
+ATTEMPT = RUN + "/attempts/1"
+JOBS = ATTEMPT + "/jobs?per_page=100"
+ARTIFACTS = RUN + "/artifacts?per_page=100"
+LISTING = f"{FORGE_ROOT}/actions/runs?head_sha={VALIDATOR}&event=workflow_dispatch&per_page=100"
+MAIN = DAF_ROOT + "/git/ref/heads/main"
+
+
+@pytest.fixture
+def evidence():
+    responses = {}
+
+    def blob(root, revision, path, data):
+        responses[f"{root}/contents/{path}?ref={revision}"] = {
+            "type": "file",
+            "path": path,
+            "encoding": "base64",
+            "content": base64.b64encode(data).decode(),
+        }
+        return hashlib.sha256(data).hexdigest()
+
+    policy = {
+        "baseline_sha": BASE,
+        "candidate_sha": HEAD,
+        "permitted_path": observer.CANDIDATE_PATH,
+        "candidate_file_sha256": blob(DAF_ROOT, HEAD, observer.CANDIDATE_PATH, b"pass\n"),
+        "trusted_test_path": observer.TEST,
+        "trusted_test_sha256": blob(FORGE_ROOT, VALIDATOR, observer.TEST, b"# trusted fixture\n"),
+        "runner": "home-ci-01",
+    }
+    binding = {
+        "intent": "Validate the bounded guidance change.",
+        "repository": DAF,
+        "candidate_pr": 7,
+        "baseline_sha": BASE,
+        "candidate_sha": HEAD,
+        "candidate_path": observer.CANDIDATE_PATH,
+        "candidate_blob_sha256": policy["candidate_file_sha256"],
+        "forge_repository": FORGE,
+        "forge_revision": VALIDATOR,
+        "workflow_id": 42,
+        "workflow_path": observer.WORKFLOW,
+        "workflow_sha256": blob(
+            FORGE_ROOT, VALIDATOR, observer.WORKFLOW, b"on: workflow_dispatch\n"
+        ),
+        "policy_sha256": blob(FORGE_ROOT, VALIDATOR, observer.POLICY, json.dumps(policy).encode()),
+        "trusted_test_sha256": policy["trusted_test_sha256"],
+        "runner": policy["runner"],
+        "max_dispatches": 1,
+        "max_reruns": 0,
+    }
+    bundle = prepare_task(
+        {
+            "schema_version": 1,
+            "plan_sha256": digest(binding),
+            "milestone_id": "m1",
+            "attempt_id": "attempt-1",
+            "repository": DAF,
+            "baseline_sha": BASE,
+            "instruction": binding["intent"],
+            "allowed_paths": [observer.CANDIDATE_PATH],
+            "required_checks": [
+                {
+                    "name": observer.JOB,
+                    "validator_id": FORGE,
+                    "source": "github_actions",
+                    "workflow_path": observer.WORKFLOW,
+                    "workflow_sha256": binding["workflow_sha256"],
+                    "artifact_name": None,
+                }
+            ],
+        }
+    )
+    binding["task_sha256"] = bundle["task_sha256"]
+    forge = {"full_name": FORGE, "private": True}
+    repo = {"full_name": DAF}
+    run = {
+        "id": 100,
+        "run_attempt": 1,
+        "workflow_id": 42,
+        "path": observer.WORKFLOW,
+        "head_sha": VALIDATOR,
+        "head_branch": "main",
+        "event": "workflow_dispatch",
+        "display_title": f"DAF code {bundle['task_sha256']} PR 7 at {HEAD}",
+        "repository": forge,
+        "head_repository": forge,
+        "status": "completed",
+        "conclusion": "success",
+        "updated_at": "2025-01-01T00:00:00Z",
+    }
+    responses.update(
+        {
+            PR: {
+                "number": 7,
+                "state": "closed",
+                "merged": True,
+                "merge_commit_sha": MERGE,
+                "updated_at": "2025-01-01T00:00:03Z",
+                "changed_files": 1,
+                "base": {"ref": "main", "sha": BASE, "repo": repo},
+                "head": {"sha": HEAD, "repo": repo},
+            },
+            PR + "/files?per_page=100": [
+                {"filename": observer.CANDIDATE_PATH, "status": "modified"}
+            ],
+            f"{DAF_ROOT}/git/commits/{HEAD}": {
+                "sha": HEAD,
+                "tree": {"sha": TREE},
+                "parents": [{"sha": BASE}],
+            },
+            f"{DAF_ROOT}/git/commits/{MERGE}": {"sha": MERGE, "tree": {"sha": TREE}},
+            MAIN: {"ref": "refs/heads/main", "object": {"sha": BASE}},
+            FORGE_ROOT: forge,
+            RUN: run,
+            ATTEMPT: {**run, "updated_at": "2025-01-01T00:00:01Z"},
+            LISTING: {"total_count": 1, "workflow_runs": [deepcopy(run)]},
+            JOBS: {
+                "total_count": 1,
+                "jobs": [
+                    {
+                        "id": 200,
+                        "run_id": 100,
+                        "run_attempt": 1,
+                        "head_sha": VALIDATOR,
+                        "name": observer.JOB,
+                        "status": "completed",
+                        "conclusion": "success",
+                        "runner_name": "home-ci-01",
+                        "labels": ["self-hosted"],
+                        "steps": [
+                            {"name": name, "status": "completed", "conclusion": "success"}
+                            for name in observer.REQUIRED_STEPS
+                        ],
+                    }
+                ],
+            },
+            ARTIFACTS: {"total_count": 0, "artifacts": []},
+        }
+    )
+    return bundle, binding, responses
+
+
+def test_cli_reobserves_original_attempt_after_merge(tmp_path, evidence, monkeypatch, capsys):
+    bundle, binding, responses = evidence
+    paths = [tmp_path / "task.json", tmp_path / "binding.json"]
+    for path, data in zip(paths, (bundle, binding), strict=True):
+        path.write_text(json.dumps(data), encoding="utf-8")
+    requests = []
+
+    def get(path):
+        requests.append(path)
+        assert path != MAIN
+        return responses[path]
+
+    monkeypatch.setattr(observer, "gh_api", get)
+    args = [*(str(path) for path in paths), "--allow-validator", FORGE, "--run-id", "100"]
+    assert observer.main(args) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert (result["state"], result["run_id"], result["run_attempt"], result["job_id"]) == (
+        "accepted",
+        100,
+        1,
+        200,
+    )
+    assert result["merge_tree_matches_candidate"] is True
+    assert result["execution_authority"] is False
+    assert result["independent_producer_provenance"] is False
+    assert observer.main(args) == 0
+    assert json.loads(capsys.readouterr().out) == result
+    assert requests.count(ATTEMPT) == 4
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["binding.json", "task.json"]
+
+
+def test_refuses_binding_drift_before_any_request(evidence):
+    bundle, binding, _ = evidence
+    binding["trusted_test_sha256"] = "0" * 64
+
+    def unexpected(path):
+        pytest.fail(f"Unexpected GET {path}")
+
+    result = observer.observe(bundle, binding, FORGE, 100, unexpected)
+    assert result["state"] == "blocked"
+    assert result["reason"] == "python_pilot_binding_mismatch"
+
+
+@pytest.mark.parametrize(
+    ("case", "reason"),
+    [
+        ("rerun", "unexpected_additional_run_attempt"),
+        ("duplicate", "run_listing_does_not_match_single_attempt"),
+        ("partial", "partial_or_malformed_listing"),
+        ("wrong_attempt", "wrong_workflow_job"),
+        ("wrong_runner", "wrong_workflow_job"),
+        ("missing_step", "required_verification_step_missing_or_unsuccessful"),
+        ("failure", "workflow_failure"),
+        ("changed_workflow", "evidence_blob_digest_mismatch"),
+    ],
+)
+def test_refuses_invalid_or_failed_evidence(evidence, case, reason):
+    bundle, binding, responses = evidence
+    job = responses[JOBS]["jobs"][0]
+    if case == "rerun":
+        responses[RUN]["run_attempt"] = 2
+    elif case == "duplicate":
+        responses[LISTING]["workflow_runs"].append({**responses[RUN], "id": 101})
+        responses[LISTING]["total_count"] = 2
+    elif case == "partial":
+        responses[LISTING]["total_count"] = 2
+    elif case == "wrong_attempt":
+        job["run_attempt"] = 2
+    elif case == "wrong_runner":
+        job["runner_name"] = "unexpected-runner"
+    elif case == "missing_step":
+        job["steps"].pop()
+    elif case == "failure":
+        responses[RUN]["conclusion"] = responses[ATTEMPT]["conclusion"] = "failure"
+    elif case == "changed_workflow":
+        url = f"{FORGE_ROOT}/contents/{observer.WORKFLOW}?ref={VALIDATOR}"
+        responses[url]["content"] = base64.b64encode(b"changed\n").decode()
+    result = observer.observe(bundle, binding, FORGE, 100, responses.__getitem__)
+    assert result["state"] == "blocked"
+    assert result["reason"] == reason
+
+
+def test_draft_main_drift_before_acceptance(evidence):
+    bundle, binding, responses = evidence
+    responses[PR].update(state="open", merged=False, draft=True)
+
+    def get(path):
+        if path == ARTIFACTS:
+            responses[MAIN]["object"]["sha"] = MERGE
+        return responses[path]
+
+    result = observer.observe(bundle, binding, FORGE, 100, get)
+    assert result["state"] == "blocked"
+    assert result["reason"] == "candidate_main_revision_changed"
+
+
+def test_pending_run_has_no_job_receipt(evidence):
+    bundle, binding, responses = evidence
+    for endpoint in (RUN, ATTEMPT):
+        responses[endpoint].update(status="queued", conclusion=None)
+    del responses[JOBS]
+    result = observer.observe(bundle, binding, FORGE, 100, responses.__getitem__)
+    assert result["state"] == "pending"
+    assert "job_id" not in result
+
+
+def test_reports_different_merge_tree_separately(evidence):
+    bundle, binding, responses = evidence
+    responses[f"{DAF_ROOT}/git/commits/{MERGE}"]["tree"]["sha"] = "f" * 40
+    result = observer.observe(bundle, binding, FORGE, 100, responses.__getitem__)
+    assert result["state"] == "accepted"
+    assert result["merge_tree_matches_candidate"] is False
