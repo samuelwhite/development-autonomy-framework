@@ -1,0 +1,356 @@
+"""Read evidence for a reviewed one-file Python candidate via GitHub CLI."""
+
+import argparse
+import base64
+import hashlib
+import json
+import sys
+from datetime import UTC, datetime
+from pathlib import Path
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from github_evidence import complete, matches_repo, obj, pr_identity, run_identity  # noqa: E402
+from homeci_candidate import check_main, gh_api  # noqa: E402
+
+from daf.contract import Refused, digest, keys, require, sha  # noqa: E402
+from daf.external_receipts import validate_repository  # noqa: E402
+from daf.receipt_bridge import read_document  # noqa: E402
+from daf.supervised_handoff import positive_id, validate_bundle  # noqa: E402
+
+WORKFLOW = ".github/workflows/daf-python-candidate.yml"
+POLICY = "ops/homeci/daf_code_candidate.json"
+TEST = "tests/daf_dispatch_identity_contract.py"
+CANDIDATE_PATH = "scripts/homeci_candidate.py"
+JOB = "DAF one-file Python candidate on HomeCI"
+REQUIRED_STEPS = (
+    "Check dispatch inputs and runner identity",
+    "Check out the approved Forge verifier and trusted test",
+    "Check out the pinned DAF baseline",
+    "Fetch the exact reviewed DAF object without checking it out",
+    "Check exact scope and run the trusted dispatch identity test",
+)
+BINDING_FIELDS = {
+    "intent",
+    "repository",
+    "candidate_pr",
+    "baseline_sha",
+    "candidate_sha",
+    "candidate_path",
+    "candidate_blob_sha256",
+    "forge_repository",
+    "forge_revision",
+    "workflow_id",
+    "workflow_path",
+    "workflow_sha256",
+    "policy_sha256",
+    "trusted_test_sha256",
+    "runner",
+    "max_dispatches",
+    "max_reruns",
+    "task_sha256",
+}
+
+
+def check_binding(bundle, value, allowed_validator):
+    task = validate_bundle(bundle)
+    binding = keys(value, BINDING_FIELDS)
+    request = task["request"]
+    repository = validate_repository(binding["repository"])
+    validator = validate_repository(binding["forge_repository"])
+    require(
+        validator.lower() == validate_repository(allowed_validator).lower()
+        and validator.lower() != repository.lower(),
+        "validator_repository_not_allowed",
+    )
+    for field in ("baseline_sha", "candidate_sha", "forge_revision"):
+        sha(binding[field], 40)
+    for field in (
+        "candidate_blob_sha256",
+        "workflow_sha256",
+        "policy_sha256",
+        "trusted_test_sha256",
+    ):
+        sha(binding[field])
+    positive_id(binding["candidate_pr"])
+    positive_id(binding["workflow_id"])
+    require(
+        request["plan_sha256"] == digest({k: v for k, v in binding.items() if k != "task_sha256"})
+        and binding["task_sha256"] == task["task_sha256"]
+        and request["repository"] == repository
+        and request["baseline_sha"] == binding["baseline_sha"]
+        and request["instruction"] == binding["intent"]
+        and binding["candidate_path"] == CANDIDATE_PATH
+        and request["allowed_paths"] == [CANDIDATE_PATH]
+        and binding["workflow_path"] == WORKFLOW
+        and binding["runner"] == "home-ci-01"
+        and type(binding["max_dispatches"]) is int
+        and binding["max_dispatches"] == 1
+        and type(binding["max_reruns"]) is int
+        and binding["max_reruns"] == 0,
+        "python_pilot_binding_mismatch",
+    )
+    require(
+        request["required_checks"]
+        == [
+            {
+                "name": JOB,
+                "validator_id": validator,
+                "source": "github_actions",
+                "workflow_path": WORKFLOW,
+                "workflow_sha256": binding["workflow_sha256"],
+                "artifact_name": None,
+            }
+        ],
+        "task_workflow_requirement_mismatch",
+    )
+    return binding
+
+
+def read_blob(get, root, path, revision, expected):
+    response = obj(get(f"{root}/contents/{path}?ref={revision}"))
+    require(
+        response.get("type") == "file"
+        and response.get("path") == path
+        and response.get("encoding") == "base64"
+        and isinstance(response.get("content"), str),
+        "wrong_evidence_file",
+    )
+    raw = base64.b64decode(response["content"].replace("\n", ""), validate=True)
+    require(hashlib.sha256(raw).hexdigest() == expected, "evidence_blob_digest_mismatch")
+    return raw
+
+
+def candidate_identity(get, root, binding):
+    pr = obj(get(f"{root}/pulls/{binding['candidate_pr']}"))
+    count, stamp, state = pr_identity(
+        pr,
+        binding["repository"],
+        binding["candidate_pr"],
+        binding["candidate_sha"],
+        binding["baseline_sha"],
+    )
+    require(pr["base"].get("ref") == "main", "wrong_candidate_base_branch")
+    if state == "closed" and pr.get("merged") is True:
+        return count, stamp, sha(pr.get("merge_commit_sha"), 40)
+    require(state == "open" and pr.get("draft") is True, "candidate_draft_required")
+    check_main(get, root, binding["baseline_sha"], "candidate_main_revision_changed")
+    return count, stamp, None
+
+
+def inspect_candidate(get, root, binding, identity):
+    count, _, merge_sha = identity
+    number = binding["candidate_pr"]
+    head, baseline = binding["candidate_sha"], binding["baseline_sha"]
+    path = f"{root}/pulls/{number}"
+    require(type(count) is int and count == 1, "candidate_scope_mismatch")
+    (file,) = complete(get(path + "/files?per_page=100"), count)
+    require(
+        file.get("filename") == CANDIDATE_PATH
+        and file.get("status") == "modified"
+        and "previous_filename" not in file,
+        "candidate_scope_mismatch",
+    )
+    commit = obj(get(f"{root}/git/commits/{head}"))
+    require(
+        commit.get("sha") == head
+        and [obj(parent).get("sha") for parent in commit.get("parents", [])] == [baseline],
+        "candidate_parent_mismatch",
+    )
+    read_blob(get, root, CANDIDATE_PATH, head, binding["candidate_blob_sha256"])
+    receipt = {"pr_state": "merged" if merge_sha else "draft", "candidate_pr": number}
+    if merge_sha:
+        merge = obj(get(f"{root}/git/commits/{merge_sha}"))
+        require(merge.get("sha") == merge_sha, "wrong_merge_revision")
+        receipt.update(
+            merge_commit_sha=merge_sha,
+            merge_tree_matches_candidate=(
+                sha(obj(merge.get("tree")).get("sha"), 40)
+                == sha(obj(commit.get("tree")).get("sha"), 40)
+            ),
+        )
+    return receipt
+
+
+def inspect_validator(get, root, binding):
+    validator = obj(get(root))
+    require(
+        validator.get("private") is True and matches_repo(validator, binding["forge_repository"]),
+        "private_validator_required",
+    )
+    head = binding["forge_revision"]
+    read_blob(get, root, WORKFLOW, head, binding["workflow_sha256"])
+    policy = obj(json.loads(read_blob(get, root, POLICY, head, binding["policy_sha256"])))
+    require(
+        policy
+        == {
+            "baseline_sha": binding["baseline_sha"],
+            "candidate_sha": binding["candidate_sha"],
+            "permitted_path": CANDIDATE_PATH,
+            "candidate_file_sha256": binding["candidate_blob_sha256"],
+            "trusted_test_path": TEST,
+            "trusted_test_sha256": binding["trusted_test_sha256"],
+            "runner": binding["runner"],
+        },
+        "python_policy_binding_mismatch",
+    )
+    read_blob(get, root, TEST, head, binding["trusted_test_sha256"])
+
+
+def inspect_run(get, root, binding, run_id, result):
+    selection = {
+        "workflow_path": WORKFLOW,
+        "workflow_id": binding["workflow_id"],
+        "run_id": run_id,
+        "attempt": 1,
+    }
+    head = binding["forge_revision"]
+    uri = f"{root}/actions/runs/{run_id}"
+    attempt_uri = uri + "/attempts/1"
+    prefix = f"DAF code {binding['task_sha256']} "
+    title = f"{prefix}PR {binding['candidate_pr']} at {binding['candidate_sha']}"
+
+    def identity(run):
+        observed = run_identity(
+            run, binding["forge_repository"], selection, head, datetime.now(UTC), historical=True
+        )
+        require(
+            run.get("display_title") == title
+            and run.get("head_branch") == "main"
+            and run.get("event") == "workflow_dispatch",
+            "wrong_workflow_dispatch",
+        )
+        return observed
+
+    attempt = identity(obj(get(attempt_uri)))
+    status, conclusion, _ = attempt
+    latest = obj(get(uri))
+    require(positive_id(latest.get("run_attempt")) == 1, "unexpected_additional_run_attempt")
+    run = identity(latest)
+    require(run[:2] == attempt[:2], "run_changed_during_observation")
+    listing = obj(get(f"{root}/actions/runs?head_sha={head}&event=workflow_dispatch&per_page=100"))
+    related = [
+        item
+        for item in complete(listing.get("workflow_runs"), listing.get("total_count"))
+        if item.get("workflow_id") == binding["workflow_id"]
+        and str(item.get("display_title", "")).startswith(prefix)
+    ]
+    require(
+        len(related) == 1 and related[0].get("id") == run_id and related[0].get("run_attempt") == 1,
+        "run_listing_does_not_match_single_attempt",
+    )
+    result.update(run_attempt=1, run_status=status, run_conclusion=conclusion)
+    if status != "completed":
+        return
+
+    response = obj(get(attempt_uri + "/jobs?per_page=100"))
+    jobs = complete(response.get("jobs"), response.get("total_count"))
+    require(len(jobs) == 1, "unexpected_workflow_jobs")
+    (job,) = jobs
+    require(
+        job.get("run_id") == run_id
+        and job.get("run_attempt") == 1
+        and job.get("head_sha") == head
+        and job.get("name") == JOB
+        and job.get("runner_name") == binding["runner"]
+        and isinstance(job.get("labels"), list)
+        and "self-hosted" in job["labels"],
+        "wrong_workflow_job",
+    )
+    result.update(job_id=positive_id(job.get("id")), runner=job["runner_name"])
+    require(conclusion == "success", f"workflow_{conclusion}")
+    require(
+        job.get("status") == "completed" and job.get("conclusion") == "success", "job_unsuccessful"
+    )
+    steps = complete(
+        job.get("steps"), len(job["steps"]) if isinstance(job.get("steps"), list) else -1
+    )
+    for name in REQUIRED_STEPS:
+        checked = [step for step in steps if step.get("name") == name]
+        require(
+            len(checked) == 1
+            and checked[0].get("status") == "completed"
+            and checked[0].get("conclusion") == "success",
+            "required_verification_step_missing_or_unsuccessful",
+        )
+    artifacts = obj(get(uri + "/artifacts?per_page=100"))
+    require(
+        complete(artifacts.get("artifacts"), artifacts.get("total_count")) == [],
+        "unexpected_artifacts",
+    )
+    require(
+        identity(obj(get(attempt_uri))) == attempt and identity(obj(get(uri))) == run,
+        "run_changed_during_observation",
+    )
+    result["artifacts"] = 0
+
+
+def observe(bundle, value, allowed_validator, run_id, get):
+    result = {
+        "status": "github_api_observation",
+        "execution_authority": False,
+        "independent_producer_provenance": False,
+        "verification": "incomplete",
+        "state": "blocked",
+    }
+    try:
+        binding = check_binding(bundle, value, allowed_validator)
+        run_id = positive_id(run_id)
+        result.update(
+            task_sha256=binding["task_sha256"],
+            candidate_sha=binding["candidate_sha"],
+            baseline_sha=binding["baseline_sha"],
+            validator_revision=binding["forge_revision"],
+            workflow_id=binding["workflow_id"],
+            run_id=run_id,
+            evidence_url=f"https://github.com/{binding['forge_repository']}/actions/runs/{run_id}/attempts/1",
+        )
+        root = f"/repos/{binding['repository']}"
+        candidate = candidate_identity(get, root, binding)
+        result.update(inspect_candidate(get, root, binding, candidate))
+        forge = f"/repos/{binding['forge_repository']}"
+        inspect_validator(get, forge, binding)
+        inspect_run(get, forge, binding, run_id, result)
+        require(
+            candidate_identity(get, root, binding) == candidate,
+            "candidate_changed_during_observation",
+        )
+        if result["run_status"] == "completed":
+            result.update(state="accepted", verification="passed")
+        else:
+            result["state"] = "pending"
+    except Refused as error:
+        result["reason"] = str(error)
+    except (KeyError, TypeError, ValueError, OSError):
+        result["reason"] = "verification_input_unavailable"
+    return result
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("bundle", type=Path)
+    parser.add_argument("binding", type=Path)
+    parser.add_argument("--allow-validator", required=True)
+    parser.add_argument("--run-id", type=int, required=True)
+    args = parser.parse_args(argv)
+    try:
+        result = observe(
+            read_document(args.bundle),
+            read_document(args.binding),
+            args.allow_validator,
+            args.run_id,
+            gh_api,
+        )
+    except (Refused, ValueError, OSError):
+        result = {
+            "state": "blocked",
+            "verification": "incomplete",
+            "reason": "invalid_verification_input",
+        }
+    print(json.dumps(result))
+    return {"accepted": 0, "pending": 1, "blocked": 2}[result["state"]]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

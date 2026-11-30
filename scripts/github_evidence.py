@@ -154,7 +154,7 @@ def timestamp(value):
     return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
 
 
-def run_identity(raw, repository, selection, head, now):
+def run_identity(raw, repository, selection, head, now, *, historical=False):
     run = obj(raw)
     require(matches_repo(run.get("repository"), repository), "wrong_github_repository")
     require(matches_repo(run.get("head_repository"), repository), "wrong_github_repository")
@@ -171,7 +171,10 @@ def run_identity(raw, repository, selection, head, now):
     )
     require(run.get("event") in ["push", "workflow_dispatch"], "unsupported_run_event")
     stamp = timestamp(run.get("updated_at"))
-    require(now - timedelta(hours=24) <= stamp <= now + timedelta(minutes=1), "stale_run")
+    require(
+        stamp <= now + timedelta(minutes=1) and (historical or stamp >= now - timedelta(hours=24)),
+        "stale_run",
+    )
     status, conclusion = run.get("status"), run.get("conclusion")
     require(status == "completed" or status in RUN_PENDING, "unsupported_run_status")
     require(
