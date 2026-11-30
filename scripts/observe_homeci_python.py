@@ -199,6 +199,36 @@ def inspect_validator(get, root, binding):
     read_blob(get, root, TEST, head, binding["trusted_test_sha256"])
 
 
+def dispatch_title(binding):
+    return (
+        f"DAF code {binding['task_sha256']} "
+        f"PR {binding['candidate_pr']} at {binding['candidate_sha']}"
+    )
+
+
+def find_dispatch(get, root, binding):
+    head = binding["forge_revision"]
+    listing = obj(get(f"{root}/actions/runs?head_sha={head}&event=workflow_dispatch&per_page=100"))
+    prefix = f"DAF code {binding['task_sha256']} "
+    related = [
+        item
+        for item in complete(listing.get("workflow_runs"), listing.get("total_count"))
+        if item.get("workflow_id") == binding["workflow_id"]
+        and isinstance(item.get("display_title"), str)
+        and item["display_title"].startswith(prefix)
+    ]
+    if not related:
+        return None
+    require(len(related) == 1, "run_listing_does_not_match_single_attempt")
+    (dispatch,) = related
+    require(
+        dispatch["display_title"] == dispatch_title(binding),
+        "run_listing_does_not_match_single_attempt",
+    )
+    require(positive_id(dispatch.get("run_attempt")) == 1, "unexpected_additional_run_attempt")
+    return positive_id(dispatch.get("id"))
+
+
 def inspect_run(get, root, binding, run_id, result):
     selection = {
         "workflow_path": WORKFLOW,
@@ -209,8 +239,7 @@ def inspect_run(get, root, binding, run_id, result):
     head = binding["forge_revision"]
     uri = f"{root}/actions/runs/{run_id}"
     attempt_uri = uri + "/attempts/1"
-    prefix = f"DAF code {binding['task_sha256']} "
-    title = f"{prefix}PR {binding['candidate_pr']} at {binding['candidate_sha']}"
+    title = dispatch_title(binding)
 
     def identity(run):
         observed = run_identity(
@@ -230,17 +259,6 @@ def inspect_run(get, root, binding, run_id, result):
     require(positive_id(latest.get("run_attempt")) == 1, "unexpected_additional_run_attempt")
     run = identity(latest)
     require(run[:2] == attempt[:2], "run_changed_during_observation")
-    listing = obj(get(f"{root}/actions/runs?head_sha={head}&event=workflow_dispatch&per_page=100"))
-    related = [
-        item
-        for item in complete(listing.get("workflow_runs"), listing.get("total_count"))
-        if item.get("workflow_id") == binding["workflow_id"]
-        and str(item.get("display_title", "")).startswith(prefix)
-    ]
-    require(
-        len(related) == 1 and related[0].get("id") == run_id and related[0].get("run_attempt") == 1,
-        "run_listing_does_not_match_single_attempt",
-    )
     result.update(run_attempt=1, run_status=status, run_conclusion=conclusion)
     if status != "completed":
         return
@@ -299,24 +317,34 @@ def observe(bundle, value, allowed_validator, run_id, get, *, journal=None):
         binding = check_binding(bundle, value, allowed_validator)
         if journal is not None:
             database = journal_directory(journal, "homeci.sqlite") / "homeci.sqlite"
-            _, run_id = reservation(database, binding)
-            require(run_id is not None, "reserved_run_not_recorded")
-        run_id = positive_id(run_id)
+            _, run_id = reservation(database, binding, require_existing=True)
+        recover = journal is not None and run_id is None
+        if not recover:
+            run_id = positive_id(run_id)
         result.update(
             task_sha256=binding["task_sha256"],
             candidate_sha=binding["candidate_sha"],
             baseline_sha=binding["baseline_sha"],
             validator_revision=binding["forge_revision"],
             workflow_id=binding["workflow_id"],
-            run_id=run_id,
-            evidence_url=f"https://github.com/{binding['forge_repository']}/actions/runs/{run_id}/attempts/1",
         )
         root = f"/repos/{binding['repository']}"
         candidate = candidate_identity(get, root, binding)
         result.update(inspect_candidate(get, root, binding, candidate))
         forge = f"/repos/{binding['forge_repository']}"
         inspect_validator(get, forge, binding)
+        if recover:
+            run_id = find_dispatch(get, forge, binding)
+            require(run_id is not None, "reserved_run_not_observed")
+        result.update(
+            run_id=run_id,
+            evidence_url=f"https://github.com/{binding['forge_repository']}/actions/runs/{run_id}/attempts/1",
+        )
         inspect_run(get, forge, binding, run_id, result)
+        require(
+            find_dispatch(get, forge, binding) == run_id,
+            "run_listing_does_not_match_single_attempt",
+        )
         require(
             candidate_identity(get, root, binding) == candidate,
             "candidate_changed_during_observation",

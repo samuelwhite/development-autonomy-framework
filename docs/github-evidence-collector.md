@@ -288,7 +288,7 @@ with the tested candidate tree as a separate read-only observation. Tree
 equality cannot change the run's recorded candidate. A different tree needs
 its own validation evidence.
 
-### Observe a known one-file Python pilot run
+### Observe or recover a one-file Python pilot run
 
 Use the private task bundle and exact Python pilot binding with the authenticated
 GitHub CLI session. The command reads the selected public candidate and private
@@ -299,10 +299,11 @@ Forge validator via GitHub GET. It accepts the one-file
 python scripts/observe_homeci_python.py task.json binding.json --allow-validator OWNER/REPO --run-id RUN_ID
 ```
 
-If the original run was recorded in the private dispatch journal, select it
-directly from that directory. The command checks the reservation against the
-exact binding before reading GitHub. A missing or unrecorded reservation
-blocks this mode and leaves the journal intact.
+Select the run from the private dispatch journal. The command checks the
+reservation against the exact binding before reading GitHub. If the
+reservation exists and the run ID is still empty after an interrupted
+dispatch, it looks for the exact original attempt in GitHub. An absent
+reservation blocks before any network read. The journal remains intact.
 
 ```text
 python scripts/observe_homeci_python.py task.json binding.json --allow-validator OWNER/REPO --journal PRIVATE_JOURNAL_DIR
@@ -311,10 +312,12 @@ python scripts/observe_homeci_python.py task.json binding.json --allow-validator
 The binding pins the candidate PR, baseline, candidate, allowed path and blob.
 It also pins the Forge workflow ID, revision and bytes, the policy and trusted
 test bytes, the runner and the task digest. The task's plan digest binds those
-values together. Supply the original run ID from the operator record. The
-command checks the exact run title, one matching run in the bounded GitHub
+values together. When using explicit selection, supply the original run ID
+from the operator record. The command checks the exact run title, one matching run in the bounded GitHub
 listing for the pinned Forge revision, attempt one, the trusted step results
-and zero artifacts.
+and zero artifacts. If the reserved run is still invisible, the command
+reports `reserved_run_not_observed`. Run the same read-only command when
+GitHub has published the run metadata.
 
 For an open draft, the command checks that DAF main still matches the baseline.
 For a merged PR, it reports whether the merge tree matches the tested candidate

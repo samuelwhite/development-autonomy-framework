@@ -166,9 +166,10 @@ def validator_api(approval, get):
     return read
 
 
-def reservation(database, approval, *, create=False):
+def reservation(database, approval, *, create=False, require_existing=False):
     """Commit intent before POST. An existing reservation can only be observed."""
     if not create and not database.exists():
+        require(not require_existing, "dispatch_reservation_not_found")
         return False, None
     connection = str(database) if create else database.as_uri() + "?mode=ro"
     with closing(sqlite3.connect(connection, uri=not create)) as db, db:
@@ -184,6 +185,7 @@ def reservation(database, approval, *, create=False):
         if row is not None:
             require(row[0] == fingerprint, "attempt_approval_changed")
             return False, row[1]
+        require(not require_existing, "dispatch_reservation_not_found")
         if create:
             db.execute("INSERT INTO attempts VALUES (?, ?, NULL)", (task, fingerprint))
         return create, None
