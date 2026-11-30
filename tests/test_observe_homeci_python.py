@@ -279,9 +279,24 @@ def test_reports_different_merge_tree_separately(evidence):
     assert result["merge_tree_matches_candidate"] is False
 
 
-@pytest.mark.parametrize("case", ["recorded", "different_binding", "unrecorded", "missing"])
+@pytest.mark.parametrize(
+    ("case", "reason"),
+    [
+        ("recorded", None),
+        ("different_binding", "attempt_approval_changed"),
+        ("missing", "dispatch_reservation_not_found"),
+        ("unreserved", "dispatch_reservation_not_found"),
+        ("lost", None),
+        ("not_yet_visible", "reserved_run_not_observed"),
+        ("duplicate", "run_listing_does_not_match_single_attempt"),
+        ("duplicate_during_verification", "run_listing_does_not_match_single_attempt"),
+        ("wrong_title", "run_listing_does_not_match_single_attempt"),
+        ("rerun", "unexpected_additional_run_attempt"),
+        ("partial", "partial_or_malformed_listing"),
+    ],
+)
 def test_cli_reads_original_reservation_without_writing(
-    tmp_path, evidence, monkeypatch, capsys, case
+    tmp_path, evidence, monkeypatch, capsys, case, reason
 ):
     bundle, binding, responses = evidence
     inputs = [tmp_path / "task.json", tmp_path / "binding.json"]
@@ -291,28 +306,53 @@ def test_cli_reads_original_reservation_without_writing(
     if case != "missing":
         observer.reservation(database, binding, create=True)
         with closing(sqlite3.connect(database)) as db, db:
-            if case != "unrecorded":
+            if case == "recorded":
                 db.execute("UPDATE attempts SET run=100")
             if case == "different_binding":
                 db.execute("UPDATE attempts SET approval=?", ("0" * 64,))
+            if case == "unreserved":
+                db.execute("DELETE FROM attempts")
     before = database.read_bytes() if database.exists() else None
+    listing = responses[LISTING]
+    if case == "not_yet_visible":
+        listing.update(workflow_runs=[], total_count=0)
+    elif case == "duplicate":
+        listing["workflow_runs"].append({**responses[RUN], "id": 101})
+        listing["total_count"] = 2
+    elif case == "wrong_title":
+        listing["workflow_runs"][0]["display_title"] += " other candidate"
+    elif case == "rerun":
+        listing["workflow_runs"][0]["run_attempt"] = 2
+    elif case == "partial":
+        listing["total_count"] = 2
+    requests = []
 
     def get(path):
-        assert case == "recorded"
+        requests.append(path)
+        if case == "duplicate_during_verification" and path == ARTIFACTS:
+            listing["workflow_runs"].append({**responses[RUN], "id": 101})
+            listing["total_count"] = 2
         return responses[path]
 
     monkeypatch.setattr(observer, "gh_api", get)
     args = [*(str(path) for path in inputs), "--allow-validator", FORGE, "--journal", str(tmp_path)]
-    assert observer.main(args) == (0 if case == "recorded" else 2)
+    assert observer.main(args) == (0 if reason is None else 2)
     result = json.loads(capsys.readouterr().out)
-    if case == "recorded":
-        assert (result["state"], result["run_id"], result["job_id"]) == ("accepted", 100, 200)
-    else:
-        expected = (
-            "attempt_approval_changed"
-            if case == "different_binding"
-            else "reserved_run_not_recorded"
+    if reason is None:
+        assert (result["state"], result["run_id"], result["run_attempt"], result["job_id"]) == (
+            "accepted",
+            100,
+            1,
+            200,
         )
-        assert result["reason"] == expected
-        assert "run_id" not in result
+        assert observer.main(args) == 0
+        assert result == json.loads(capsys.readouterr().out)
+        assert requests.count(LISTING) == (2 if case == "recorded" else 4)
+    else:
+        assert result["reason"] == reason
+        assert result["verification"] == "incomplete"
+    if case in {"missing", "unreserved", "different_binding"}:
+        assert requests == []
+    if case in {"not_yet_visible", "duplicate", "wrong_title", "rerun", "partial"}:
+        assert ATTEMPT not in requests
     assert (database.read_bytes() if database.exists() else None) == before
