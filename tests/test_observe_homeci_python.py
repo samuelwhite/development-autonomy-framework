@@ -1,7 +1,9 @@
 import base64
 import hashlib
 import json
+import sqlite3
 import sys
+from contextlib import closing
 from copy import deepcopy
 from pathlib import Path
 
@@ -275,3 +277,42 @@ def test_reports_different_merge_tree_separately(evidence):
     result = observer.observe(bundle, binding, FORGE, 100, responses.__getitem__)
     assert result["state"] == "accepted"
     assert result["merge_tree_matches_candidate"] is False
+
+
+@pytest.mark.parametrize("case", ["recorded", "different_binding", "unrecorded", "missing"])
+def test_cli_reads_original_reservation_without_writing(
+    tmp_path, evidence, monkeypatch, capsys, case
+):
+    bundle, binding, responses = evidence
+    inputs = [tmp_path / "task.json", tmp_path / "binding.json"]
+    for path, data in zip(inputs, (bundle, binding), strict=True):
+        path.write_text(json.dumps(data), encoding="utf-8")
+    database = tmp_path / "homeci.sqlite"
+    if case != "missing":
+        observer.reservation(database, binding, create=True)
+        with closing(sqlite3.connect(database)) as db, db:
+            if case != "unrecorded":
+                db.execute("UPDATE attempts SET run=100")
+            if case == "different_binding":
+                db.execute("UPDATE attempts SET approval=?", ("0" * 64,))
+    before = database.read_bytes() if database.exists() else None
+
+    def get(path):
+        assert case == "recorded"
+        return responses[path]
+
+    monkeypatch.setattr(observer, "gh_api", get)
+    args = [*(str(path) for path in inputs), "--allow-validator", FORGE, "--journal", str(tmp_path)]
+    assert observer.main(args) == (0 if case == "recorded" else 2)
+    result = json.loads(capsys.readouterr().out)
+    if case == "recorded":
+        assert (result["state"], result["run_id"], result["job_id"]) == ("accepted", 100, 200)
+    else:
+        expected = (
+            "attempt_approval_changed"
+            if case == "different_binding"
+            else "reserved_run_not_recorded"
+        )
+        assert result["reason"] == expected
+        assert "run_id" not in result
+    assert (database.read_bytes() if database.exists() else None) == before

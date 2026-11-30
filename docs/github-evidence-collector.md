@@ -299,6 +299,15 @@ Forge validator via GitHub GET. It accepts the one-file
 python scripts/observe_homeci_python.py task.json binding.json --allow-validator OWNER/REPO --run-id RUN_ID
 ```
 
+If the original run was recorded in the private dispatch journal, select it
+directly from that directory. The command checks the reservation against the
+exact binding before reading GitHub. A missing or unrecorded reservation
+blocks this mode and leaves the journal intact.
+
+```text
+python scripts/observe_homeci_python.py task.json binding.json --allow-validator OWNER/REPO --journal PRIVATE_JOURNAL_DIR
+```
+
 The binding pins the candidate PR, baseline, candidate, allowed path and blob.
 It also pins the Forge workflow ID, revision and bytes, the policy and trusted
 test bytes, the runner and the task digest. The task's plan digest binds those

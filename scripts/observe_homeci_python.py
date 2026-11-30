@@ -4,6 +4,7 @@ import argparse
 import base64
 import hashlib
 import json
+import sqlite3
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
@@ -12,11 +13,11 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from github_evidence import complete, matches_repo, obj, pr_identity, run_identity  # noqa: E402
-from homeci_candidate import check_main, gh_api  # noqa: E402
+from homeci_candidate import check_main, gh_api, reservation  # noqa: E402
 
 from daf.contract import Refused, digest, keys, require, sha  # noqa: E402
 from daf.external_receipts import validate_repository  # noqa: E402
-from daf.receipt_bridge import read_document  # noqa: E402
+from daf.receipt_bridge import journal_directory, read_document  # noqa: E402
 from daf.supervised_handoff import positive_id, validate_bundle  # noqa: E402
 
 WORKFLOW = ".github/workflows/daf-python-candidate.yml"
@@ -286,7 +287,7 @@ def inspect_run(get, root, binding, run_id, result):
     result["artifacts"] = 0
 
 
-def observe(bundle, value, allowed_validator, run_id, get):
+def observe(bundle, value, allowed_validator, run_id, get, *, journal=None):
     result = {
         "status": "github_api_observation",
         "execution_authority": False,
@@ -296,6 +297,10 @@ def observe(bundle, value, allowed_validator, run_id, get):
     }
     try:
         binding = check_binding(bundle, value, allowed_validator)
+        if journal is not None:
+            database = journal_directory(journal, "homeci.sqlite") / "homeci.sqlite"
+            _, run_id = reservation(database, binding)
+            require(run_id is not None, "reserved_run_not_recorded")
         run_id = positive_id(run_id)
         result.update(
             task_sha256=binding["task_sha256"],
@@ -322,6 +327,8 @@ def observe(bundle, value, allowed_validator, run_id, get):
             result["state"] = "pending"
     except Refused as error:
         result["reason"] = str(error)
+    except sqlite3.Error:
+        result["reason"] = "reservation_journal_unavailable"
     except (KeyError, TypeError, ValueError, OSError):
         result["reason"] = "verification_input_unavailable"
     return result
@@ -332,7 +339,11 @@ def main(argv=None):
     parser.add_argument("bundle", type=Path)
     parser.add_argument("binding", type=Path)
     parser.add_argument("--allow-validator", required=True)
-    parser.add_argument("--run-id", type=int, required=True)
+    selection = parser.add_mutually_exclusive_group(required=True)
+    selection.add_argument("--run-id", type=int)
+    selection.add_argument(
+        "--journal", type=Path, help="Read the original run from the private journal"
+    )
     args = parser.parse_args(argv)
     try:
         result = observe(
@@ -341,6 +352,7 @@ def main(argv=None):
             args.allow_validator,
             args.run_id,
             gh_api,
+            journal=args.journal,
         )
     except (Refused, ValueError, OSError):
         result = {
