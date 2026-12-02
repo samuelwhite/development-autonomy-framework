@@ -328,3 +328,24 @@ means the observation was blocked. Run the same read-only command to recheck
 an existing run. The result is GitHub metadata evidence and carries no
 execution authority or independent producer attestation. Keep the input files
 and output with the private operator evidence.
+
+Add `--retain-history` to the journal command to retain changed observations
+and export the Mission Control read model.
+
+```text
+python scripts/observe_homeci_python.py task.json binding.json --allow-validator OWNER/REPO --journal PRIVATE_JOURNAL_DIR --retain-history
+```
+
+Use the same directory after an interruption. For example, the first observation
+can report `reserved_run_not_observed` and the next can verify the original attempt.
+Both results remain in `PRIVATE_JOURNAL_DIR/python-pilot-history/journal.sqlite`.
+The dispatch reservation in `homeci.sqlite` stays intact. Consecutive identical
+observations reuse the same entry. A different run after an established run has
+been observed is retained as blocked evidence.
+
+Point authenticated Mission Control at `python-pilot-history/python-pilot.json`
+through `DAF_DOCUMENT_PILOT_FILE`. The atomic snapshot contains the first and
+up to seven most recent observations. The dashboard uses the latest observation
+for its verdict and keeps earlier entries visible in Development and HomeCI.
+Mount the snapshot directory read-only. GitHub access is still read-only and the
+plain `--journal` command retains its original no-write behavior.
