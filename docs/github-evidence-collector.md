@@ -386,3 +386,22 @@ from 0 to 1200 to change it. A verified attempt exits 0 and stops at draft
 review. A pending run exits 1. Blocked or still unobservable evidence exits 2.
 An ambiguous run stays blocked. The snapshot follows the same authenticated
 read-only setup described above.
+
+### Shared workflow and reviewed candidate records
+
+For a shared Forge workflow revision, the private binding adds
+`approval_record_path` and `trusted_test_path`. The approval record is committed
+under `ops/homeci/daf-python-approvals/<candidate_pr>.json` in private Forge and
+`policy_sha256` is the SHA-256 of that exact Git blob. A record contains schema
+version 1, the PR number, baseline and candidate commits, the permitted path,
+candidate file digest, trusted test path and digest, and the runner. The changed
+path remains `scripts/homeci_candidate.py`. The trusted test lives in
+`tests/daf_python_contracts/` in the same reviewed Forge revision.
+
+The command checks both the local approval digest and the committed record
+before reserving or sending. A GitHub-hosted gate checks the same record again
+before the self-hosted job can start. Use a fresh private journal per candidate
+and the existing command above. It checks for the record's previous dispatch
+across Forge revisions before sending, and verifies the hosted approval job as
+well as the HomeCI job. Resume a lost reply from the same journal. Observations
+for older single-candidate Forge revisions continue to use their pinned policy.
