@@ -166,7 +166,7 @@ def validator_api(approval, get):
     return read
 
 
-def reservation(database, approval, *, create=False, require_existing=False):
+def reservation(database, approval, *, create=False, require_existing=False, exclusive=False):
     """Commit intent before POST. An existing reservation can only be observed."""
     if not create and not database.exists():
         require(not require_existing, "dispatch_reservation_not_found")
@@ -181,6 +181,12 @@ def reservation(database, approval, *, create=False, require_existing=False):
             )
         task = approval["task_sha256"]
         fingerprint = digest(approval)
+        if exclusive:
+            require(
+                db.execute("SELECT 1 FROM attempts WHERE task<>? LIMIT 1", (task,)).fetchone()
+                is None,
+                "dispatch_journal_in_use",
+            )
         row = db.execute("SELECT approval, run FROM attempts WHERE task=?", (task,)).fetchone()
         if row is not None:
             require(row[0] == fingerprint, "attempt_approval_changed")
@@ -226,13 +232,17 @@ def run_or_resume(database, approval, get, post):
         except Refused:
             raise Refused("dispatch_outcome_unknown") from None
     require(run_id is not None, "dispatch_outcome_unknown")
+    record_run(database, approval, run_id)
+    return run_id
+
+
+def record_run(database, approval, run_id):
     with closing(sqlite3.connect(database)) as db, db:
         changed = db.execute(
-            "UPDATE attempts SET run=? WHERE task=? AND (run IS NULL OR run=?)",
-            (run_id, approval["task_sha256"], run_id),
+            """UPDATE attempts SET run=? WHERE task=? AND approval=? AND (run IS NULL OR run=?)""",
+            (run_id, approval["task_sha256"], digest(approval), run_id),
         ).rowcount
         require(changed == 1, "wrong_run_attempt")
-    return run_id
 
 
 def check_dispatch_identity(run, approval, result):

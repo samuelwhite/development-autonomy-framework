@@ -3,17 +3,21 @@ import hashlib
 import json
 import sqlite3
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from copy import deepcopy
 from pathlib import Path
+from threading import Barrier
+from types import SimpleNamespace
 
 import pytest
 
-from daf.contract import digest
+from daf.contract import Refused, digest
 from daf.supervised_handoff import prepare_task
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
+import live_python_pilot as live  # noqa: E402
 import observe_homeci_python as observer  # noqa: E402
 
 DAF = "example/daf"
@@ -433,3 +437,177 @@ def test_history_retains_initial_refusal_and_original_run(tmp_path, evidence, mo
     )
     assert invoke(2)["reason"] == "python_pilot_history_run_changed"
     assert json.loads(snapshot.read_bytes())["history"][-1].get("run_id") is None
+
+
+@pytest.fixture
+def live_pilot(tmp_path, evidence):
+    bundle, binding, responses = evidence
+    responses[PR].update(state="open", merged=False, draft=True)
+    forge_main = FORGE_ROOT + "/git/ref/heads/main"
+    responses[forge_main] = {"ref": "refs/heads/main", "object": {"sha": VALIDATOR}}
+    workflow = FORGE_ROOT + "/actions/workflows/42"
+    responses[workflow] = {"id": 42, "path": observer.WORKFLOW, "state": "active"}
+    approval = {"schema_version": 1, "binding_sha256": digest(binding), "journal": str(tmp_path)}
+    database = tmp_path / "homeci.sqlite"
+    posts = []
+    dispatch = {"visible": False, "lost": False}
+
+    def api(path, data=None):
+        if data is not None:
+            assert path == workflow + "/dispatches"
+            assert live.reservation(database, binding, require_existing=True) == (False, None)
+            assert data == {
+                "ref": "main",
+                "inputs": {
+                    "task_sha256": bundle["task_sha256"],
+                    "candidate_pr": "7",
+                    "baseline_sha": BASE,
+                    "candidate_sha": HEAD,
+                    "expected_forge_sha": VALIDATOR,
+                },
+            }
+            posts.append(data)
+            if dispatch["lost"]:
+                raise Refused("github_request_unavailable")
+            dispatch["visible"] = True
+            return {"workflow_run_id": 100}
+        if path == LISTING and not dispatch["visible"]:
+            return {"total_count": 0, "workflow_runs": []}
+        return responses[path]
+
+    def run(*, wait_seconds=0):
+        return live.execute(
+            bundle, binding, approval, digest(approval), FORGE, wait_seconds=wait_seconds, api=api
+        )
+
+    return SimpleNamespace(
+        bundle=bundle,
+        binding=binding,
+        responses=responses,
+        approval=approval,
+        database=database,
+        dispatch=dispatch,
+        posts=posts,
+        api=api,
+        run=run,
+    )
+
+
+def test_approved_pilot_keeps_draft_and_uses_one_dispatch(live_pilot):
+    first = live_pilot.run()
+    restarted = live_pilot.run()
+    assert first == restarted
+    assert first["verification"] == "passed" and first["pr_state"] == "draft"
+    assert (first["run_id"], first["run_attempt"], first["job_id"]) == (100, 1, 200)
+    assert live.reservation(live_pilot.database, live_pilot.binding) == (False, 100)
+    history = json.loads(Path(first["history_file"]).read_text(encoding="utf-8"))["history"]
+    assert [event["state"] for event in history] == ["accepted"]
+    assert len(live_pilot.posts) == 1
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_live_pilot_observes_lost_response_without_dispatch_retry(live_pilot, monkeypatch, restart):
+    live_pilot.dispatch["lost"] = True
+    if restart:
+        first = live_pilot.run()
+        assert first["reason"] == "reserved_run_not_observed"
+        journal_bytes = live_pilot.database.read_bytes()
+        live_pilot.dispatch["visible"] = True
+        recovered = live_pilot.run()
+        assert live_pilot.database.read_bytes() == journal_bytes
+    else:
+        times = iter((0, 0, 10))
+
+        def make_run_visible(seconds):
+            assert seconds == 10
+            live_pilot.dispatch["visible"] = True
+
+        monkeypatch.setattr(
+            live, "time", SimpleNamespace(monotonic=lambda: next(times), sleep=make_run_visible)
+        )
+        recovered = live_pilot.run(wait_seconds=10)
+    assert (recovered["state"], recovered["run_id"], recovered["job_id"]) == ("accepted", 100, 200)
+    history = json.loads(Path(recovered["history_file"]).read_text(encoding="utf-8"))["history"]
+    assert [(item["state"], item.get("reason")) for item in history] == [
+        ("blocked", "dispatch_outcome_unknown"),
+        ("blocked", "reserved_run_not_observed"),
+        ("accepted", None),
+    ]
+    assert live.reservation(live_pilot.database, live_pilot.binding) == (False, None)
+    assert len(live_pilot.posts) == 1
+
+
+@pytest.mark.parametrize(
+    "case", ["digest", "binding", "known_run", "old_history", "old_reservation"]
+)
+def test_live_pilot_refuses_before_any_dispatch(live_pilot, tmp_path, case):
+    pilot = live_pilot
+    approval_sha = digest(pilot.approval)
+    reason = {
+        "digest": "live_approval_digest_changed",
+        "binding": "live_python_approval_binding_changed",
+        "known_run": "unreserved_dispatch_present",
+        "old_history": "dispatch_history_without_reservation",
+        "old_reservation": "dispatch_journal_in_use",
+    }[case]
+    if case == "digest":
+        pilot.approval["journal"] = str(tmp_path / "other")
+    elif case == "binding":
+        pilot.approval["binding_sha256"] = "0" * 64
+        approval_sha = digest(pilot.approval)
+    elif case == "known_run":
+        pilot.dispatch["visible"] = True
+    elif case == "old_history":
+        directory = tmp_path / "python-pilot-history"
+        directory.mkdir()
+        (directory / "python-pilot.json").write_text("{}", encoding="utf-8")
+    elif case == "old_reservation":
+        live.reservation(pilot.database, {**pilot.binding, "task_sha256": "0" * 64}, create=True)
+
+    def api(path, data=None):
+        assert case not in {"digest", "binding", "old_history"}
+        return pilot.api(path, data)
+
+    with pytest.raises(Refused, match=f"^{reason}$"):
+        live.execute(
+            pilot.bundle,
+            pilot.binding,
+            pilot.approval,
+            approval_sha,
+            FORGE,
+            wait_seconds=0,
+            api=api,
+        )
+    assert pilot.posts == []
+    if case != "old_reservation":
+        assert not pilot.database.exists()
+
+
+def test_live_pilot_does_not_send_if_forge_moves_after_reservation(live_pilot):
+    pilot = live_pilot
+    pilot.responses[FORGE_ROOT + "/git/ref/heads/main"]["object"]["sha"] = MERGE
+    with pytest.raises(Refused, match="^validator_main_revision_changed$"):
+        pilot.run()
+    assert pilot.run()["reason"] == "reserved_run_not_observed"
+    assert pilot.posts == []
+    assert live.reservation(pilot.database, pilot.binding) == (False, None)
+
+
+def test_two_approved_operators_can_only_start_one_dispatch(live_pilot):
+    pilot = live_pilot
+    ready = Barrier(2, timeout=10)
+
+    def api(path, data=None):
+        result = pilot.api(path, data)
+        if path == LISTING:
+            ready.wait()
+        return result
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [
+            executor.submit(live.dispatch_if_new, pilot.database, pilot.binding, api)
+            for _ in range(2)
+        ]
+        assert [future.result(timeout=15) for future in futures] == [None, None]
+    assert len(pilot.posts) == 1
+    assert live.reservation(pilot.database, pilot.binding) == (False, 100)
