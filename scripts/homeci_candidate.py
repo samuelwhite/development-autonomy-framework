@@ -471,6 +471,11 @@ def next_action(result):
     reason = result.get("reason")
     if reason == "candidate_main_revision_changed":
         return "Recheck the draft against the pinned baseline. Keep the existing journal."
+    if reason == "wrong_run_attempt":
+        return (
+            "Inspect the original run and attempt recorded for this journal. "
+            "Keep the existing journal."
+        )
     if reason == "attempt_approval_changed":
         return "Find the approval originally recorded for this journal. Keep the existing journal."
     if reason == "wrong_workflow_dispatch":
