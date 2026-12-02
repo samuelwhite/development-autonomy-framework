@@ -4,6 +4,7 @@ import argparse
 import base64
 import hashlib
 import json
+import re
 import sqlite3
 import sys
 from datetime import UTC, datetime
@@ -24,6 +25,10 @@ from daf.supervised_handoff import positive_id, validate_bundle  # noqa: E402
 WORKFLOW = ".github/workflows/daf-python-candidate.yml"
 POLICY = "ops/homeci/daf_code_candidate.json"
 TEST = "tests/daf_dispatch_identity_contract.py"
+RECORD_DIRECTORY = "ops/homeci/daf-python-approvals"
+REVIEWED_TEST = re.compile(r"tests/daf_python_contracts/[a-z][a-z0-9_]{0,63}\.py\Z")
+APPROVAL_JOB = "DAF Python approval on GitHub"
+APPROVAL_STEP = "Review the exact candidate approval"
 CANDIDATE_PATH = "scripts/homeci_candidate.py"
 JOB = "DAF one-file Python candidate on HomeCI"
 REQUIRED_STEPS = (
@@ -57,7 +62,10 @@ BINDING_FIELDS = {
 
 def check_binding(bundle, value, allowed_validator):
     task = validate_bundle(bundle)
-    binding = keys(value, BINDING_FIELDS)
+    shared = isinstance(value, dict) and "approval_record_path" in value
+    binding = keys(
+        value, BINDING_FIELDS | ({"approval_record_path", "trusted_test_path"} if shared else set())
+    )
     request = task["request"]
     repository = validate_repository(binding["repository"])
     validator = validate_repository(binding["forge_repository"])
@@ -77,6 +85,13 @@ def check_binding(bundle, value, allowed_validator):
         sha(binding[field])
     positive_id(binding["candidate_pr"])
     positive_id(binding["workflow_id"])
+    if shared:
+        require(
+            binding["approval_record_path"] == f"{RECORD_DIRECTORY}/{binding['candidate_pr']}.json"
+            and isinstance(binding["trusted_test_path"], str)
+            and REVIEWED_TEST.fullmatch(binding["trusted_test_path"]) is not None,
+            "python_approval_record_path_mismatch",
+        )
     require(
         request["plan_sha256"] == digest({k: v for k, v in binding.items() if k != "task_sha256"})
         and binding["task_sha256"] == task["task_sha256"]
@@ -183,47 +198,66 @@ def inspect_validator(get, root, binding):
     )
     head = binding["forge_revision"]
     read_blob(get, root, WORKFLOW, head, binding["workflow_sha256"])
-    policy = obj(json.loads(read_blob(get, root, POLICY, head, binding["policy_sha256"])))
+    record = binding.get("approval_record_path")
+    test = binding.get("trusted_test_path", TEST)
+    policy = obj(json.loads(read_blob(get, root, record or POLICY, head, binding["policy_sha256"])))
+    expected = {
+        "baseline_sha": binding["baseline_sha"],
+        "candidate_sha": binding["candidate_sha"],
+        "permitted_path": CANDIDATE_PATH,
+        "candidate_file_sha256": binding["candidate_blob_sha256"],
+        "trusted_test_path": test,
+        "trusted_test_sha256": binding["trusted_test_sha256"],
+        "runner": binding["runner"],
+    }
+    if record:
+        expected.update(schema_version=1, candidate_pr=binding["candidate_pr"])
     require(
-        policy
-        == {
-            "baseline_sha": binding["baseline_sha"],
-            "candidate_sha": binding["candidate_sha"],
-            "permitted_path": CANDIDATE_PATH,
-            "candidate_file_sha256": binding["candidate_blob_sha256"],
-            "trusted_test_path": TEST,
-            "trusted_test_sha256": binding["trusted_test_sha256"],
-            "runner": binding["runner"],
-        },
+        policy == expected
+        and (
+            not record
+            or (type(policy["schema_version"]) is int and type(policy["candidate_pr"]) is int)
+        ),
         "python_policy_binding_mismatch",
     )
-    read_blob(get, root, TEST, head, binding["trusted_test_sha256"])
+    read_blob(get, root, test, head, binding["trusted_test_sha256"])
 
 
 def dispatch_title(binding):
-    return (
+    title = (
         f"DAF code {binding['task_sha256']} "
         f"PR {binding['candidate_pr']} at {binding['candidate_sha']}"
     )
+    if "approval_record_path" in binding:
+        title += f" approval {binding['policy_sha256']}"
+    return title
 
 
 def find_dispatch(get, root, binding):
     head = binding["forge_revision"]
-    listing = obj(get(f"{root}/actions/runs?head_sha={head}&event=workflow_dispatch&per_page=100"))
+    shared = "approval_record_path" in binding
+    workflow = binding["workflow_id"]
+    route = f"/actions/workflows/{workflow}/runs?" if shared else f"/actions/runs?head_sha={head}&"
+    listing = obj(get(f"{root}{route}event=workflow_dispatch&per_page=100"))
     prefix = f"DAF code {binding['task_sha256']} "
+    record = f" approval {binding['policy_sha256']}"
     related = [
         item
         for item in complete(listing.get("workflow_runs"), listing.get("total_count"))
         if item.get("workflow_id") == binding["workflow_id"]
         and isinstance(item.get("display_title"), str)
-        and item["display_title"].startswith(prefix)
+        and (
+            item["display_title"].startswith(prefix)
+            or (shared and item["display_title"].endswith(record))
+        )
     ]
     if not related:
         return None
     require(len(related) == 1, "run_listing_does_not_match_single_attempt")
     (dispatch,) = related
     require(
-        dispatch["display_title"] == dispatch_title(binding),
+        dispatch["display_title"] == dispatch_title(binding)
+        and (not shared or dispatch.get("head_sha") == head),
         "run_listing_does_not_match_single_attempt",
     )
     require(positive_id(dispatch.get("run_attempt")) == 1, "unexpected_additional_run_attempt")
@@ -266,6 +300,29 @@ def inspect_run(get, root, binding, run_id, result):
 
     response = obj(get(attempt_uri + "/jobs?per_page=100"))
     jobs = complete(response.get("jobs"), response.get("total_count"))
+    if "approval_record_path" in binding:
+        gates = [item for item in jobs if item.get("name") == APPROVAL_JOB]
+        require(len(gates) == 1, "unexpected_workflow_jobs")
+        (gate,) = gates
+        require(
+            gate.get("run_id") == run_id
+            and gate.get("run_attempt") == 1
+            and gate.get("head_sha") == head
+            and gate.get("status") == "completed"
+            and gate.get("conclusion") == "success"
+            and isinstance(gate.get("labels"), list)
+            and "ubuntu-24.04" in gate["labels"]
+            and "self-hosted" not in gate["labels"]
+            and isinstance(gate.get("steps"), list)
+            and [
+                step.get("conclusion")
+                for step in complete(gate["steps"], len(gate["steps"]))
+                if step.get("name") == APPROVAL_STEP and step.get("status") == "completed"
+            ]
+            == ["success"],
+            "python_approval_gate_unverified",
+        )
+        jobs.remove(gate)
     require(len(jobs) == 1, "unexpected_workflow_jobs")
     (job,) = jobs
     require(

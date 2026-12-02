@@ -36,6 +36,10 @@ MAIN = DAF_ROOT + "/git/ref/heads/main"
 
 @pytest.fixture
 def evidence():
+    return make_evidence()
+
+
+def make_evidence(*, candidate=HEAD, pr=7, run_id=100, shared=False):
     responses = {}
 
     def blob(root, revision, path, data):
@@ -49,19 +53,28 @@ def evidence():
 
     policy = {
         "baseline_sha": BASE,
-        "candidate_sha": HEAD,
+        "candidate_sha": candidate,
         "permitted_path": observer.CANDIDATE_PATH,
-        "candidate_file_sha256": blob(DAF_ROOT, HEAD, observer.CANDIDATE_PATH, b"pass\n"),
-        "trusted_test_path": observer.TEST,
-        "trusted_test_sha256": blob(FORGE_ROOT, VALIDATOR, observer.TEST, b"# trusted fixture\n"),
+        "candidate_file_sha256": blob(
+            DAF_ROOT, candidate, observer.CANDIDATE_PATH, f"# {pr}\n".encode()
+        ),
+        "trusted_test_path": f"tests/daf_python_contracts/pilot_{pr}.py"
+        if shared
+        else observer.TEST,
         "runner": "home-ci-01",
     }
+    policy["trusted_test_sha256"] = blob(
+        FORGE_ROOT, VALIDATOR, policy["trusted_test_path"], f"# trusted fixture {pr}\n".encode()
+    )
+    record = f"{observer.RECORD_DIRECTORY}/{pr}.json" if shared else observer.POLICY
+    if shared:
+        policy.update(schema_version=1, candidate_pr=pr)
     binding = {
         "intent": "Validate the bounded guidance change.",
         "repository": DAF,
-        "candidate_pr": 7,
+        "candidate_pr": pr,
         "baseline_sha": BASE,
-        "candidate_sha": HEAD,
+        "candidate_sha": candidate,
         "candidate_path": observer.CANDIDATE_PATH,
         "candidate_blob_sha256": policy["candidate_file_sha256"],
         "forge_repository": FORGE,
@@ -71,18 +84,20 @@ def evidence():
         "workflow_sha256": blob(
             FORGE_ROOT, VALIDATOR, observer.WORKFLOW, b"on: workflow_dispatch\n"
         ),
-        "policy_sha256": blob(FORGE_ROOT, VALIDATOR, observer.POLICY, json.dumps(policy).encode()),
+        "policy_sha256": blob(FORGE_ROOT, VALIDATOR, record, json.dumps(policy).encode()),
         "trusted_test_sha256": policy["trusted_test_sha256"],
         "runner": policy["runner"],
         "max_dispatches": 1,
         "max_reruns": 0,
     }
+    if shared:
+        binding.update(approval_record_path=record, trusted_test_path=policy["trusted_test_path"])
     bundle = prepare_task(
         {
             "schema_version": 1,
             "plan_sha256": digest(binding),
             "milestone_id": "m1",
-            "attempt_id": "attempt-1",
+            "attempt_id": "attempt-1" if not shared else f"pilot-{pr}",
             "repository": DAF,
             "baseline_sha": BASE,
             "instruction": binding["intent"],
@@ -102,15 +117,19 @@ def evidence():
     binding["task_sha256"] = bundle["task_sha256"]
     forge = {"full_name": FORGE, "private": True}
     repo = {"full_name": DAF}
+    pull = f"{DAF_ROOT}/pulls/{pr}"
+    run_path = f"{FORGE_ROOT}/actions/runs/{run_id}"
+    attempt = run_path + "/attempts/1"
+    listing = shared_listing() if shared else LISTING
     run = {
-        "id": 100,
+        "id": run_id,
         "run_attempt": 1,
         "workflow_id": 42,
         "path": observer.WORKFLOW,
         "head_sha": VALIDATOR,
         "head_branch": "main",
         "event": "workflow_dispatch",
-        "display_title": f"DAF code {bundle['task_sha256']} PR 7 at {HEAD}",
+        "display_title": observer.dispatch_title(binding),
         "repository": forge,
         "head_repository": forge,
         "status": "completed",
@@ -119,36 +138,36 @@ def evidence():
     }
     responses.update(
         {
-            PR: {
-                "number": 7,
+            pull: {
+                "number": pr,
                 "state": "closed",
                 "merged": True,
                 "merge_commit_sha": MERGE,
                 "updated_at": "2025-01-01T00:00:03Z",
                 "changed_files": 1,
                 "base": {"ref": "main", "sha": BASE, "repo": repo},
-                "head": {"sha": HEAD, "repo": repo},
+                "head": {"sha": candidate, "repo": repo},
             },
-            PR + "/files?per_page=100": [
+            pull + "/files?per_page=100": [
                 {"filename": observer.CANDIDATE_PATH, "status": "modified"}
             ],
-            f"{DAF_ROOT}/git/commits/{HEAD}": {
-                "sha": HEAD,
+            f"{DAF_ROOT}/git/commits/{candidate}": {
+                "sha": candidate,
                 "tree": {"sha": TREE},
                 "parents": [{"sha": BASE}],
             },
             f"{DAF_ROOT}/git/commits/{MERGE}": {"sha": MERGE, "tree": {"sha": TREE}},
             MAIN: {"ref": "refs/heads/main", "object": {"sha": BASE}},
             FORGE_ROOT: forge,
-            RUN: run,
-            ATTEMPT: {**run, "updated_at": "2025-01-01T00:00:01Z"},
-            LISTING: {"total_count": 1, "workflow_runs": [deepcopy(run)]},
-            JOBS: {
+            run_path: run,
+            attempt: {**run, "updated_at": "2025-01-01T00:00:01Z"},
+            listing: {"total_count": 1, "workflow_runs": [deepcopy(run)]},
+            attempt + "/jobs?per_page=100": {
                 "total_count": 1,
                 "jobs": [
                     {
-                        "id": 200,
-                        "run_id": 100,
+                        "id": run_id + 100,
+                        "run_id": run_id,
                         "run_attempt": 1,
                         "head_sha": VALIDATOR,
                         "name": observer.JOB,
@@ -163,10 +182,30 @@ def evidence():
                     }
                 ],
             },
-            ARTIFACTS: {"total_count": 0, "artifacts": []},
+            run_path + "/artifacts?per_page=100": {"total_count": 0, "artifacts": []},
         }
     )
+    if shared:
+        jobs = responses[attempt + "/jobs?per_page=100"]
+        jobs["jobs"].insert(
+            0,
+            {
+                **jobs["jobs"][0],
+                "id": run_id + 200,
+                "name": observer.APPROVAL_JOB,
+                "labels": ["ubuntu-24.04"],
+                "runner_name": "hosted",
+                "steps": [
+                    {"name": observer.APPROVAL_STEP, "status": "completed", "conclusion": "success"}
+                ],
+            },
+        )
+        jobs["total_count"] = 2
     return bundle, binding, responses
+
+
+def shared_listing():
+    return f"{FORGE_ROOT}/actions/workflows/42/runs?event=workflow_dispatch&per_page=100"
 
 
 def test_cli_reobserves_original_attempt_after_merge(tmp_path, evidence, monkeypatch, capsys):
@@ -441,8 +480,13 @@ def test_history_retains_initial_refusal_and_original_run(tmp_path, evidence, mo
 
 @pytest.fixture
 def live_pilot(tmp_path, evidence):
+    return make_live_pilot(tmp_path, evidence)
+
+
+def make_live_pilot(tmp_path, evidence):
     bundle, binding, responses = evidence
-    responses[PR].update(state="open", merged=False, draft=True)
+    pr = binding["candidate_pr"]
+    responses[f"{DAF_ROOT}/pulls/{pr}"].update(state="open", merged=False, draft=True)
     forge_main = FORGE_ROOT + "/git/ref/heads/main"
     responses[forge_main] = {"ref": "refs/heads/main", "object": {"sha": VALIDATOR}}
     workflow = FORGE_ROOT + "/actions/workflows/42"
@@ -450,7 +494,10 @@ def live_pilot(tmp_path, evidence):
     approval = {"schema_version": 1, "binding_sha256": digest(binding), "journal": str(tmp_path)}
     database = tmp_path / "homeci.sqlite"
     posts = []
-    dispatch = {"visible": False, "lost": False}
+    dispatch = {"visible": False, "lost": False, "earlier": []}
+    shared = "approval_record_path" in binding
+    listing = shared_listing() if shared else LISTING
+    run_id = responses[listing]["workflow_runs"][0]["id"]
 
     def api(path, data=None):
         if data is not None:
@@ -460,19 +507,22 @@ def live_pilot(tmp_path, evidence):
                 "ref": "main",
                 "inputs": {
                     "task_sha256": bundle["task_sha256"],
-                    "candidate_pr": "7",
+                    "candidate_pr": str(pr),
                     "baseline_sha": BASE,
-                    "candidate_sha": HEAD,
+                    "candidate_sha": binding["candidate_sha"],
                     "expected_forge_sha": VALIDATOR,
+                    **({"record_sha256": binding["policy_sha256"]} if shared else {}),
                 },
             }
             posts.append(data)
             if dispatch["lost"]:
                 raise Refused("github_request_unavailable")
             dispatch["visible"] = True
-            return {"workflow_run_id": 100}
-        if path == LISTING and not dispatch["visible"]:
-            return {"total_count": 0, "workflow_runs": []}
+            return {"workflow_run_id": run_id}
+        if path == listing:
+            records = responses[path]["workflow_runs"] if dispatch["visible"] else []
+            runs = records + dispatch["earlier"]
+            return {"total_count": len(runs), "workflow_runs": runs}
         return responses[path]
 
     def run(*, wait_seconds=0):
@@ -611,3 +661,82 @@ def test_two_approved_operators_can_only_start_one_dispatch(live_pilot):
         assert [future.result(timeout=15) for future in futures] == [None, None]
     assert len(pilot.posts) == 1
     assert live.reservation(pilot.database, pilot.binding) == (False, 100)
+
+
+def test_two_approved_drafts_share_one_workflow_and_recover_original_attempt(tmp_path):
+    paths = [tmp_path / name for name in ("first", "second")]
+    for path in paths:
+        path.mkdir()
+    first = make_live_pilot(paths[0], make_evidence(shared=True))
+    second = make_live_pilot(
+        paths[1], make_evidence(shared=True, candidate="f" * 40, pr=8, run_id=101)
+    )
+    assert first.binding["policy_sha256"] != second.binding["policy_sha256"]
+    for field in ("forge_revision", "workflow_id", "workflow_sha256", "baseline_sha"):
+        assert first.binding[field] == second.binding[field]
+    accepted = first.run()
+    assert accepted["verification"] == "passed" and accepted["pr_state"] == "draft"
+    assert first.run() == accepted and len(first.posts) == 1
+    second.dispatch.update(lost=True, earlier=first.responses[shared_listing()]["workflow_runs"])
+    assert second.run()["reason"] == "reserved_run_not_observed"
+    reservation_bytes = second.database.read_bytes()
+    second.dispatch["visible"] = True
+    recovered = second.run()
+    assert (
+        recovered["verification"],
+        recovered["pr_state"],
+        recovered["run_id"],
+        recovered["job_id"],
+    ) == (
+        "passed",
+        "draft",
+        101,
+        201,
+    )
+    assert second.database.read_bytes() == reservation_bytes and len(second.posts) == 1
+    history = json.loads(Path(recovered["history_file"]).read_bytes())["history"]
+    assert [(item["state"], item.get("reason")) for item in history] == [
+        ("blocked", "dispatch_outcome_unknown"),
+        ("blocked", "reserved_run_not_observed"),
+        ("accepted", None),
+    ]
+
+
+@pytest.mark.parametrize("fault", ["missing", "mismatch", "other_task", "other_revision"])
+def test_shared_records_refuse_before_reserving_or_dispatching(tmp_path, fault):
+    evidence = make_evidence(shared=True)
+    bundle, binding, responses = evidence
+    record = f"{FORGE_ROOT}/contents/{binding['approval_record_path']}?ref={VALIDATOR}"
+    if fault == "mismatch":
+        wrong = json.loads(base64.b64decode(responses[record]["content"]))
+        wrong["candidate_pr"] = 8
+        raw = json.dumps(wrong).encode()
+        responses[record]["content"] = base64.b64encode(raw).decode()
+        binding["policy_sha256"] = hashlib.sha256(raw).hexdigest()
+        request = {
+            **bundle["request"],
+            "plan_sha256": digest({k: v for k, v in binding.items() if k != "task_sha256"}),
+        }
+        bundle = prepare_task(request)
+        binding["task_sha256"] = bundle["task_sha256"]
+    pilot = make_live_pilot(tmp_path, (bundle, binding, responses))
+    if fault == "missing":
+        responses[record] = {"message": "Not Found"}
+    if fault in {"other_task", "other_revision"}:
+        existing = deepcopy(responses[shared_listing()]["workflow_runs"][0])
+        if fault == "other_task":
+            existing["display_title"] = existing["display_title"].replace(
+                bundle["task_sha256"], "f" * 64
+            )
+        else:
+            existing["head_sha"] = "f" * 40
+        pilot.dispatch["earlier"] = [existing]
+    reason = {
+        "missing": "wrong_evidence_file",
+        "mismatch": "python_policy_binding_mismatch",
+        "other_task": "run_listing_does_not_match_single_attempt",
+        "other_revision": "run_listing_does_not_match_single_attempt",
+    }[fault]
+    with pytest.raises(Refused, match=f"^{reason}$"):
+        pilot.run()
+    assert pilot.posts == [] and not pilot.database.exists()

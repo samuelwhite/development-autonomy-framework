@@ -88,21 +88,21 @@ def dispatch_if_new(database, binding, api):
         "candidate_changed_before_dispatch",
     )
     check_main(api, forge, binding["forge_revision"], "validator_main_revision_changed")
+    inputs = {
+        "task_sha256": binding["task_sha256"],
+        "candidate_pr": str(binding["candidate_pr"]),
+        "baseline_sha": binding["baseline_sha"],
+        "candidate_sha": binding["candidate_sha"],
+        "expected_forge_sha": binding["forge_revision"],
+    }
+    if "approval_record_path" in binding:
+        inputs["record_sha256"] = binding["policy_sha256"]
     try:
         run = positive_id(
             obj(
                 api(
                     workflow + "/dispatches",
-                    {
-                        "ref": "main",
-                        "inputs": {
-                            "task_sha256": binding["task_sha256"],
-                            "candidate_pr": str(binding["candidate_pr"]),
-                            "baseline_sha": binding["baseline_sha"],
-                            "candidate_sha": binding["candidate_sha"],
-                            "expected_forge_sha": binding["forge_revision"],
-                        },
-                    },
+                    {"ref": "main", "inputs": inputs},
                 )
             ).get("workflow_run_id")
         )
