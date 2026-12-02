@@ -469,6 +469,8 @@ def next_action(result):
         return "Review the tested candidate and linked HomeCI evidence."
 
     reason = result.get("reason")
+    if reason == "candidate_main_revision_changed":
+        return "Recheck the draft against the pinned baseline. Keep the existing journal."
     if reason == "attempt_approval_changed":
         return "Find the approval originally recorded for this journal. Keep the existing journal."
     if reason == "wrong_workflow_dispatch":
