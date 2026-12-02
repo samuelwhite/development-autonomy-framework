@@ -469,6 +469,8 @@ def next_action(result):
         return "Review the tested candidate and linked HomeCI evidence."
 
     reason = result.get("reason")
+    if reason == "attempt_approval_changed":
+        return "Find the approval originally recorded for this journal. Keep the existing journal."
     if reason == "wrong_workflow_dispatch":
         return (
             "Compare the reported dispatch identity fields with the approved binding. "
