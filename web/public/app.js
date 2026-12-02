@@ -330,18 +330,25 @@ function documentPilot(item) {
   };
   const [state, label] = states[item.state] ?? [item.state, labels[item.state]];
   const codeRehearsal = item.kind === 'code-rehearsal';
+  const pythonPilot = item.kind === 'python-pilot';
   const simulated = codeRehearsal || item.kind === 'document-rehearsal';
   const evidence = !simulated && item.run && `${repoUrl(item.validator)}/actions/runs/${item.run}`;
   const reason = {
     branch_publish_outcome_unknown: 'Branch publication is uncertain. Resume the same attempt to check GitHub.',
     draft_create_outcome_unknown: 'Draft creation is uncertain. Resume the same attempt to check GitHub.',
     dispatch_outcome_unknown: 'Dispatch is uncertain. Resume the same attempt to look for the original run.',
+    reserved_run_not_observed: 'The reserved run is not visible in GitHub yet.',
+    python_pilot_history_run_changed: 'The observed run differs from the run retained for this attempt.',
     wrong_workflow_dispatch: 'Run metadata is incomplete or differs from the approved dispatch.',
     focused_test_failed: 'The focused Python test failed.',
     attempt_incomplete: 'This attempt was interrupted. Review the retained evidence before proceeding.',
   };
-  return panel(codeRehearsal ? 'Code rehearsal' : simulated ? 'Documentation rehearsal' : 'Documentation pilot', [
-    element('div', 'row', element('strong', '', item.task), badge(state, label)),
+  const title = pythonPilot ? 'Python pilot' : codeRehearsal ? 'Code rehearsal'
+    : simulated ? 'Documentation rehearsal' : 'Documentation pilot';
+  const reasonText = (code) => Object.hasOwn(reason, code) ? reason[code] : code.replaceAll('_', ' ');
+  return panel(title, [
+    element('div', 'row', element('strong', '', item.task),
+      badge(state, pythonPilot && item.state === 'review' ? 'Verification passed' : label)),
     meta(`Attempt ${item.attempt}`, item.file),
     element('p', 'meta', 'Candidate ', element('code', '', item.candidate)),
     item.taskSha && element('p', 'meta', 'Task SHA-256 ', element('code', '', item.taskSha)),
@@ -352,13 +359,22 @@ function documentPilot(item) {
         item.job && `${simulated ? 'Simulated job' : 'Job'} ${item.job}`,
         item.runner, item.conclusion && item.conclusion.replaceAll('_', ' '))
       : item.run && meta(`${simulated ? 'Reserved simulated run' : 'Reserved run'} ${item.run}`),
-    item.reason && note(reason[item.reason] ?? item.reason.replaceAll('_', ' ')),
+    item.reason && note(reasonText(item.reason)),
+    item.merged && note(item.mergeTreeMatches === true ? 'The merged tree matches the tested candidate.'
+      : item.mergeTreeMatches === false ? 'The merged tree differs from the tested candidate.' : 'The pull request is merged.'),
     simulated && item.pr && meta(`Simulated PR #${item.pr}`),
     !simulated && links(item.pr && link(`PR #${item.pr}`, `${repoUrl(item.repository)}/pull/${item.pr}`),
       evidence && (item.runAttempt
         ? link('HomeCI attempt', `${evidence}/attempts/${item.runAttempt}`)
         : link('HomeCI run', evidence)),
       evidence && item.job && link('Job log', `${evidence}/job/${item.job}`)),
+    pythonPilot && element('section', '', element('h3', '', 'Verification history'),
+      ...item.history.map(event => element('div', '',
+        meta(`Observation ${event.sequence}`, { blocked: 'Blocked', pending: 'Pending', accepted: 'Passed' }[event.state],
+          event.run && `Run ${event.run}`, event.runAttempt && `Attempt ${event.runAttempt}`, event.job && `Job ${event.job}`),
+        event.reason && note(reasonText(event.reason)),
+        event.state === 'accepted' && links(link('Verified attempt',
+          `${repoUrl(item.validator)}/actions/runs/${event.run}/attempts/${event.runAttempt}`))))),
   ]);
 }
 

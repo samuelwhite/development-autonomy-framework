@@ -356,3 +356,80 @@ def test_cli_reads_original_reservation_without_writing(
     if case in {"not_yet_visible", "duplicate", "wrong_title", "rerun", "partial"}:
         assert ATTEMPT not in requests
     assert (database.read_bytes() if database.exists() else None) == before
+
+
+def test_history_retains_initial_refusal_and_original_run(tmp_path, evidence, monkeypatch, capsys):
+    bundle, binding, responses = evidence
+    task_file, binding_file = tmp_path / "task.json", tmp_path / "binding.json"
+    task_file.write_text(json.dumps(bundle), encoding="utf-8")
+    binding_file.write_text(json.dumps(binding), encoding="utf-8")
+    database = tmp_path / "homeci.sqlite"
+    assert observer.reservation(database, binding, create=True) == (True, None)
+    before = database.read_bytes()
+    listing = responses[LISTING]
+    original = listing["workflow_runs"]
+    args = [
+        str(task_file),
+        str(binding_file),
+        "--allow-validator",
+        FORGE,
+        "--journal",
+        str(tmp_path),
+    ]
+    monkeypatch.setattr(observer, "gh_api", responses.__getitem__)
+
+    def invoke(expected):
+        assert observer.main([*args, "--retain-history"]) == expected
+        result = json.loads(capsys.readouterr().out)
+        assert database.read_bytes() == before
+        return result
+
+    listing.update(workflow_runs=[], total_count=0)
+    assert observer.main(args) == 2
+    assert json.loads(capsys.readouterr().out)["reason"] == "reserved_run_not_observed"
+    assert not (tmp_path / "python-pilot-history").exists()
+    result = invoke(2)
+    snapshot = Path(result["history_file"])
+    first = {
+        "sequence": 1,
+        "state": "blocked",
+        "reason": "reserved_run_not_observed",
+        "pr_state": "merged",
+        "merge_commit_sha": MERGE,
+        "merge_tree_matches_candidate": True,
+    }
+    assert json.loads(snapshot.read_bytes())["history"] == [first]
+
+    listing.update(workflow_runs=original, total_count=1)
+    accepted = invoke(0)
+    latest = json.loads(snapshot.read_bytes())
+    assert latest["candidate_sha"] == HEAD and latest["task_sha256"] == bundle["task_sha256"]
+    assert latest["history"][0] == first
+    assert (accepted["run_id"], accepted["run_attempt"], accepted["job_id"]) == (100, 1, 200)
+    assert latest["history"][1]["state"] == "accepted"
+    saved = snapshot.read_bytes()
+    assert invoke(0) == accepted
+    assert snapshot.read_bytes() == saved
+
+    listing.update(workflow_runs=[], total_count=0)
+    assert invoke(2)["reason"] == "reserved_run_not_observed"
+    history = json.loads(snapshot.read_bytes())["history"]
+    assert [event["state"] for event in history] == ["blocked", "accepted", "blocked"]
+    assert [event["sequence"] for event in history] == [1, 2, 3]
+
+    replacement = {**responses[RUN], "id": 101}
+    listing.update(workflow_runs=[replacement], total_count=1)
+    replacement_uri = FORGE_ROOT + "/actions/runs/101"
+    responses.update(
+        {
+            replacement_uri: replacement,
+            replacement_uri + "/attempts/1": replacement,
+            replacement_uri + "/attempts/1/jobs?per_page=100": {
+                "total_count": 1,
+                "jobs": [{**responses[JOBS]["jobs"][0], "run_id": 101}],
+            },
+            replacement_uri + "/artifacts?per_page=100": responses[ARTIFACTS],
+        }
+    )
+    assert invoke(2)["reason"] == "python_pilot_history_run_changed"
+    assert json.loads(snapshot.read_bytes())["history"][-1].get("run_id") is None

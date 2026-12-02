@@ -3,7 +3,8 @@
 An isolated viewer instance can read the pilot's latest retained
 observation via `DAF_DOCUMENT_PILOT_FILE`. Mount the private journal directory
 read-only so atomic snapshot replacements are visible. Set the variable to its
-`document-pilot.json` file and configure the repositories named in that
+`document-pilot.json` file or the Python observer's `python-pilot-history/python-pilot.json`
+and configure the repositories named in that
 snapshot. The rehearsal uses `example/daf` and `example/validator`. Show
 private validator evidence only with the validator listed as a private source.
 Viewer authentication is required. Development and HomeCI show the attempt and
@@ -11,6 +12,8 @@ its evidence. `kind: code-rehearsal` and `kind: document-rehearsal` mark simulat
 snapshots. Their PR, run and job IDs are shown as labelled text. Existing live
 snapshots retain their evidence links. A known run can be shown as reserved while
 its attempt evidence is incomplete. The web application provides no execution controls.
+For a Python pilot, both views show the latest verdict, the first observation
+and recent history. Configure the validator as a private source to show this snapshot.
 
 Mission Control brings GitHub planning and HomeCI validation into one read-only browser workspace. It runs separately from the Python preview and Electron desktop application.
 

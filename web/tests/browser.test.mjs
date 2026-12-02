@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
-import { mkdir } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { missionControl } from '../server.mjs';
@@ -15,6 +16,57 @@ const launch = () => chromium.launch(channel ? { channel } : {});
 async function noHorizontalOverflow(page) {
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
 }
+
+test('Python pilot retains the interruption through recovery in both views', { timeout: 30_000 }, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'daf-python-pilot-'));
+  const pilotFile = join(directory, 'python-pilot.json');
+  const validator = 'example/private-validation';
+  const history = [{ sequence: 1, state: 'blocked', reason: 'reserved_run_not_observed' }];
+  const fixture = { schema_version: 1, kind: 'python-pilot', repository: entry.repository,
+    validator_repository: validator, workflow_revision: 'c'.repeat(40), workflow_id: 42,
+    task: 'm1', attempt: 'attempt-1', task_sha256: '9'.repeat(64), file: 'scripts/homeci_candidate.py',
+    candidate_sha: commit, draft_pr: 7, history };
+  const write = () => writeFile(pilotFile, JSON.stringify(fixture));
+  const app = missionControl({ repositories: [entry, { repository: validator, visibility: 'private', planning: false }],
+    host: '127.0.0.1', password, pilotFile }, { fetcher: githubFixture });
+  let browser;
+  t.after(async () => {
+    try { await browser?.close(); } finally {
+      try { await app.stop(); } finally { await rm(directory, { recursive: true, force: true }); }
+    }
+  });
+  await write();
+  const origin = await listen(app);
+  assert.equal((await fetch(`${origin}/api/mission-control`)).status, 401);
+  browser = await launch();
+  const page = await browser.newPage({ httpCredentials: { username: 'daf', password } });
+  page.setDefaultTimeout(6000);
+  await page.goto(`${origin}/#development`);
+  const panel = page.getByRole('heading', { name: 'Python pilot' }).locator('..').locator('..');
+  await panel.getByText('Observation 1 · Blocked', { exact: true }).waitFor();
+  assert.equal(await panel.getByRole('link', { name: 'HomeCI attempt' }).count(), 0);
+
+  history.push({ sequence: 2, state: 'accepted', run_id: 100, run_attempt: 1, job_id: 200,
+    runner: 'home-ci-01', run_conclusion: 'success', pr_state: 'merged', merge_tree_matches_candidate: true });
+  await write();
+  await page.getByRole('button', { name: 'Refresh view' }).click();
+  for (const view of ['Development', 'HomeCI']) {
+    await page.getByRole('link', { name: view, exact: true }).click();
+    await panel.getByText('Verification passed', { exact: true }).waitFor();
+    await panel.getByText('Observation 1 · Blocked', { exact: true }).waitFor();
+    await panel.getByText('Observation 2 · Passed · Run 100 · Attempt 1 · Job 200', { exact: true }).waitFor();
+    await panel.getByText('The merged tree matches the tested candidate.', { exact: true }).waitFor();
+    assert.equal(await panel.getByRole('link', { name: 'Verified attempt' }).getAttribute('href'),
+      `https://github.com/${validator}/actions/runs/100/attempts/1`);
+    assert.equal(await panel.getByRole('button').count(), 0);
+  }
+  history.push({ sequence: 3, state: 'blocked', reason: 'python_pilot_history_run_changed' });
+  await write();
+  await page.getByRole('button', { name: 'Refresh view' }).click();
+  await panel.getByText('Observation 3 · Blocked', { exact: true }).waitFor();
+  await panel.getByText('Observation 2 · Passed · Run 100 · Attempt 1 · Job 200', { exact: true }).waitFor();
+  assert.equal(await panel.getByText('Verification passed', { exact: true }).count(), 0);
+});
 
 test('responsive dashboard navigates source-linked planning and job evidence safely', { timeout: 30_000 }, async (t) => {
   const app = missionControl({ repositories: [entry] }, { fetcher: githubFixture });

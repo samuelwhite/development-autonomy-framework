@@ -94,8 +94,13 @@ def checked_candidate(repository, task, edit, review, expected):
 def snapshot(journal, value):
     # Retain every distinct observation. The atomic export is only the latest read model.
     append_observation(journal, value)
-    target = local_path(journal / "document-pilot.json")
-    with NamedTemporaryFile(dir=journal, delete=False) as temporary:
+    write_snapshot(journal / "document-pilot.json", value)
+    return value
+
+
+def write_snapshot(target, value):
+    target = local_path(target)
+    with NamedTemporaryFile(dir=target.parent, delete=False) as temporary:
         staged = Path(temporary.name)
         try:
             temporary.write(canonical(value).encode())
@@ -109,7 +114,6 @@ def snapshot(journal, value):
         staged.replace(target)
     finally:
         staged.unlink(missing_ok=True)
-    return value
 
 
 def reconcile(db, action, read, write, admit):

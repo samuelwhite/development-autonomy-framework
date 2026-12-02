@@ -14,6 +14,7 @@ if __name__ == "__main__":
 
 from github_evidence import complete, matches_repo, obj, pr_identity, run_identity  # noqa: E402
 from homeci_candidate import check_main, gh_api, reservation  # noqa: E402
+from python_pilot_history import retain  # noqa: E402
 
 from daf.contract import Refused, digest, keys, require, sha  # noqa: E402
 from daf.external_receipts import validate_repository  # noqa: E402
@@ -372,17 +373,36 @@ def main(argv=None):
     selection.add_argument(
         "--journal", type=Path, help="Read the original run from the private journal"
     )
+    parser.add_argument(
+        "--retain-history", action="store_true", help="Retain a local Mission Control observation"
+    )
     args = parser.parse_args(argv)
+    if args.retain_history and args.journal is None:
+        parser.error("--retain-history requires --journal")
     try:
-        result = observe(
-            read_document(args.bundle),
-            read_document(args.binding),
-            args.allow_validator,
-            args.run_id,
-            gh_api,
-            journal=args.journal,
-        )
-    except (Refused, ValueError, OSError):
+        bundle, binding = read_document(args.bundle), read_document(args.binding)
+        if args.retain_history:
+            check_binding(bundle, binding, args.allow_validator)
+
+        def read():
+            return observe(
+                bundle, binding, args.allow_validator, args.run_id, gh_api, journal=args.journal
+            )
+
+        result = retain(args.journal, bundle, binding, read) if args.retain_history else read()
+    except sqlite3.Error:
+        result = {
+            "state": "blocked",
+            "verification": "incomplete",
+            "reason": "python_pilot_history_unavailable",
+        }
+    except Refused as error:
+        result = {
+            "state": "blocked",
+            "verification": "incomplete",
+            "reason": str(error) if args.retain_history else "invalid_verification_input",
+        }
+    except (ValueError, OSError, KeyError, TypeError):
         result = {
             "state": "blocked",
             "verification": "incomplete",
