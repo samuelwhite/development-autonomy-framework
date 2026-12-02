@@ -22,8 +22,8 @@ test('Python pilot retains the interruption through recovery in both views', { t
   const pilotFile = join(directory, 'python-pilot.json');
   const validator = 'example/private-validation';
   const history = [{ sequence: 1, state: 'blocked', reason: 'reserved_run_not_observed' }];
-  const fixture = { schema_version: 1, kind: 'python-pilot', repository: entry.repository,
-    validator_repository: validator, workflow_revision: 'c'.repeat(40), workflow_id: 42,
+  const fixture = { schema_version: 1, kind: 'python-pilot', repository: entry.repository.toUpperCase(),
+    validator_repository: 'example/Private-Validation', workflow_revision: 'c'.repeat(40), workflow_id: 42,
     task: 'm1', attempt: 'attempt-1', task_sha256: '9'.repeat(64), file: 'scripts/homeci_candidate.py',
     candidate_sha: commit, draft_pr: 7, history };
   const write = () => writeFile(pilotFile, JSON.stringify(fixture));

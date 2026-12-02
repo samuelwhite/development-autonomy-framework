@@ -11,6 +11,7 @@ const conclusions = ['success', 'failure', 'cancelled', 'skipped', 'timed_out', 
   'action_required', 'stale', 'startup_failure'];
 const integer = (value) => Number.isSafeInteger(value) && value > 0;
 const matches = (pattern, value) => typeof value === 'string' && pattern.test(value);
+const repositoryKey = (value) => typeof value === 'string' ? value.toLowerCase() : null;
 const reason = (value) => matches(/^[a-z_]{1,80}$/, value) ? value : null;
 
 function pythonHistory(items) {
@@ -48,14 +49,15 @@ export function readDocumentPilot(path, repositories) {
     const codeRehearsal = item?.kind === 'code-rehearsal';
     const pythonPilot = item?.kind === 'python-pilot';
     const simulated = codeRehearsal || item?.kind === 'document-rehearsal';
-    if (item?.schema_version !== 1 || !repositories.some(r => r.repository === item.repository) ||
+    const repository = repositoryKey(item?.repository);
+    if (item?.schema_version !== 1 || !repositories.some(r => r.repository === repository) ||
         (item.kind !== undefined && !simulated && !pythonPilot) ||
         !matches(atom, item.task) || !matches(atom, item.attempt) ||
         !(pythonPilot ? item.file === pythonCandidate : matches(codeRehearsal ? python : document, item.file)) ||
         item.file.length > 240 || !matches(SHA, item.candidate_sha) ||
         (!pythonPilot && !states.includes(item.state))) return null;
     const validator = repositories.find(r => r.visibility === 'private' &&
-      r.repository === item.validator_repository)?.repository;
+      r.repository === repositoryKey(item.validator_repository))?.repository;
     const history = pythonPilot && pythonHistory(item.history);
     if (pythonPilot && (!validator || !history || !matches(SHA, item.workflow_revision) ||
         !integer(item.workflow_id) || !integer(item.draft_pr) || !matches(/^[a-f0-9]{64}$/, item.task_sha256))) return null;
@@ -70,7 +72,7 @@ export function readDocumentPilot(path, repositories) {
       workflowId: validator && integer(item.workflow_id) ? item.workflow_id : null,
       state: item.state, reason: reason(item.reason),
       pr: integer(item.draft_pr) ? item.draft_pr : null,
-      repository: item.repository, validator, run, runAttempt: attempt,
+      repository, validator, run, runAttempt: attempt,
       job: attempt && integer(item.job_id) ? item.job_id : null,
       runner: attempt && matches(atom, item.runner) ? item.runner : null,
       conclusion: attempt && conclusions.includes(item.conclusion) ? item.conclusion : null,

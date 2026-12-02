@@ -349,3 +349,40 @@ up to seven most recent observations. The dashboard uses the latest observation
 for its verdict and keeps earlier entries visible in Development and HomeCI.
 Mount the snapshot directory read-only. GitHub access is still read-only and the
 plain `--journal` command retains its original no-write behavior.
+
+### Run an approved Python pilot through draft review
+
+Use the reviewed, already published draft and its pinned, activated Forge
+workflow. The Python pilot command uses the same task bundle and exact binding
+as the observer. It starts from the operator's authenticated GitHub CLI session,
+which needs write access to dispatch the private workflow. Mission Control can
+continue to use its read-only access.
+
+Give the approval a dedicated, existing private journal directory. Review the
+exact binding and approve this separate envelope with its canonical DAF digest.
+The journal path is part of the approval and is reused after any interruption.
+
+```json
+{
+  "schema_version": 1,
+  "binding_sha256": "REVIEWED_BINDING_SHA256",
+  "journal": "ABSOLUTE_PRIVATE_JOURNAL_PATH"
+}
+```
+
+```text
+python scripts/live_python_pilot.py task.json binding.json approval.json --approval-sha256 APPROVED_DIGEST --allow-validator OWNER/REPO
+```
+
+The command checks the draft, current baseline, active workflow and pinned
+validator inputs before reserving the single dispatch. It then invokes the
+observer and exports the Mission Control history automatically. If the reply
+is lost, the history records the interruption. The command keeps looking for
+the original attempt using GitHub reads. After a restart, use the same command
+and approval to continue from the existing reservation.
+
+The observation wait defaults to 900 seconds. Use `--wait-seconds` with a value
+from 0 to 1200 to change it. A verified attempt exits 0 and stops at draft
+review. A pending run exits 1. Blocked or still unobservable evidence exits 2.
+An ambiguous run stays blocked. The snapshot follows the same authenticated
+read-only setup described above.
