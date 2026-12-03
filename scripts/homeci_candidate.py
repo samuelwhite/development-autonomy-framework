@@ -476,6 +476,11 @@ def next_action(result):
             "Inspect the original run and attempt recorded for this journal. "
             "Keep the existing journal."
         )
+    if reason == "wrong_runner":
+        return (
+            "Check the runner assigned to the original HomeCI job against the approved runner. "
+            "Keep the existing journal."
+        )
     if reason == "attempt_approval_changed":
         return "Find the approval originally recorded for this journal. Keep the existing journal."
     if reason == "wrong_workflow_dispatch":
