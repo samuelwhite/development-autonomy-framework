@@ -471,6 +471,11 @@ def next_action(result):
     reason = result.get("reason")
     if reason == "candidate_main_revision_changed":
         return "Recheck the draft against the pinned baseline. Keep the existing journal."
+    if reason == "validator_main_revision_changed":
+        return (
+            "Compare Forge main with the approved workflow revision. "
+            "Keep the existing journal and get a new approval for any revision change."
+        )
     if reason == "wrong_run_attempt":
         return (
             "Inspect the original run and attempt recorded for this journal. "
