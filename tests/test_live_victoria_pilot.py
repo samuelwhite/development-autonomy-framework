@@ -18,7 +18,12 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 import live_victoria_pilot as pilot  # noqa: E402
-from victoria_receipt import APPROVAL_DOMAIN, PRODUCER_DOMAIN, byte_digest  # noqa: E402
+from victoria_receipt import (  # noqa: E402
+    APPROVAL_DOMAIN,
+    PRODUCER_DOMAIN,
+    byte_digest,
+    verify_approval,
+)
 
 from daf.contract import Refused, canonical, digest  # noqa: E402
 
@@ -317,6 +322,27 @@ class Fixture:
 @pytest.fixture
 def github(tmp_path, signing_keys):
     return Fixture(tmp_path, signing_keys)
+
+
+def test_signed_scope_requires_exact_json_types(signing_keys):
+    approver, raw_key, _, _ = signing_keys
+    now = datetime.now(UTC)
+    statement = {
+        "schema_version": 1,
+        "purpose": "one-victoria-documentation-dispatch",
+        "scope": {"candidate_pr": True},
+        "issued_at": stamp(now),
+        "expires_at": stamp(now + timedelta(hours=1)),
+    }
+    envelope = {
+        "statement": statement,
+        "public_key": base64.b64encode(raw_key).decode(),
+        "signature": base64.b64encode(
+            sign(approver, APPROVAL_DOMAIN + canonical(statement).encode())
+        ).decode(),
+    }
+    with pytest.raises(Refused, match="victoria_signed_approval_scope_mismatch"):
+        verify_approval(envelope, {"candidate_pr": 1}, digest(statement), byte_digest(raw_key))
 
 
 def test_read_only_without_reservation(github):

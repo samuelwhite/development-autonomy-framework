@@ -72,7 +72,7 @@ def verify_approval(envelope, scope, seal, approver_pin):
         type(statement["schema_version"]) is int
         and statement["schema_version"] == 1
         and statement["purpose"] == "one-victoria-documentation-dispatch"
-        and statement["scope"] == scope
+        and canonical(statement["scope"]) == canonical(scope)
         and digest(statement) == sha(seal),
         "victoria_signed_approval_scope_mismatch",
     )
