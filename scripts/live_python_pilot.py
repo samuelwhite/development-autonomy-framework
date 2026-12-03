@@ -28,6 +28,7 @@ from daf.supervised_handoff import positive_id  # noqa: E402
 
 RECHECK = {
     "reserved_run_not_observed",
+    "reserved_run_missing_from_listing",
     "run_changed_during_observation",
     "github_request_unavailable",
     "github_request_failed",

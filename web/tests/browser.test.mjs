@@ -46,7 +46,9 @@ test('Python pilot retains the interruption through recovery in both views', { t
   await panel.getByText('Observation 1 · Blocked', { exact: true }).waitFor();
   assert.equal(await panel.getByRole('link', { name: 'HomeCI attempt' }).count(), 0);
 
-  history.push({ sequence: 2, state: 'accepted', run_id: 100, run_attempt: 1, job_id: 200,
+  history.push({ sequence: 2, state: 'blocked', reason: 'reserved_run_missing_from_listing',
+    run_id: 100, run_attempt: 1, pr_state: 'draft' });
+  history.push({ sequence: 3, state: 'accepted', run_id: 100, run_attempt: 1, job_id: 200,
     runner: 'home-ci-01', run_conclusion: 'success', pr_state: 'merged', merge_tree_matches_candidate: true });
   await write();
   await page.getByRole('button', { name: 'Refresh view' }).click();
@@ -54,17 +56,19 @@ test('Python pilot retains the interruption through recovery in both views', { t
     await page.getByRole('link', { name: view, exact: true }).click();
     await panel.getByText('Verification passed', { exact: true }).waitFor();
     await panel.getByText('Observation 1 · Blocked', { exact: true }).waitFor();
-    await panel.getByText('Observation 2 · Passed · Run 100 · Attempt 1 · Job 200', { exact: true }).waitFor();
+    await panel.getByText('Observation 2 · Blocked · Run 100 · Attempt 1', { exact: true }).waitFor();
+    await panel.getByText('GitHub has yet to list the reserved run for this workflow.', { exact: true }).waitFor();
+    await panel.getByText('Observation 3 · Passed · Run 100 · Attempt 1 · Job 200', { exact: true }).waitFor();
     await panel.getByText('The merged tree matches the tested candidate.', { exact: true }).waitFor();
     assert.equal(await panel.getByRole('link', { name: 'Verified attempt' }).getAttribute('href'),
       `https://github.com/${validator}/actions/runs/100/attempts/1`);
     assert.equal(await panel.getByRole('button').count(), 0);
   }
-  history.push({ sequence: 3, state: 'blocked', reason: 'python_pilot_history_run_changed' });
+  history.push({ sequence: 4, state: 'blocked', reason: 'python_pilot_history_run_changed' });
   await write();
   await page.getByRole('button', { name: 'Refresh view' }).click();
-  await panel.getByText('Observation 3 · Blocked', { exact: true }).waitFor();
-  await panel.getByText('Observation 2 · Passed · Run 100 · Attempt 1 · Job 200', { exact: true }).waitFor();
+  await panel.getByText('Observation 4 · Blocked', { exact: true }).waitFor();
+  await panel.getByText('Observation 3 · Passed · Run 100 · Attempt 1 · Job 200', { exact: true }).waitFor();
   assert.equal(await panel.getByText('Verification passed', { exact: true }).count(), 0);
 });
 
