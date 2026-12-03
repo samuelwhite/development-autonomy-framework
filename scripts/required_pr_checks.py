@@ -1,10 +1,12 @@
 """Read the required GitHub checks attached to the exact candidate pull request."""
 
 import time
+from datetime import UTC, datetime, timedelta
 
-from github_evidence import complete, obj
+from github_evidence import complete, obj, timestamp
 
 from daf.contract import Refused, require
+from daf.supervised_handoff import positive_id
 
 PR_CHECKS = """
 query($owner: String!, $repo: String!, $number: Int!) {
@@ -19,8 +21,11 @@ query($owner: String!, $repo: String!, $number: Int!) {
             nodes {
               __typename
               ... on CheckRun {
-                name status conclusion isRequired(pullRequestNumber: $number)
-                checkSuite { app { databaseId } commit { oid } workflowRun { event } }
+                name status conclusion databaseId completedAt detailsUrl
+                isRequired(pullRequestNumber: $number)
+                checkSuite {
+                  app { databaseId } commit { oid } workflowRun { event databaseId }
+                }
               }
               ... on StatusContext { context isRequired(pullRequestNumber: $number) }
             }
@@ -119,8 +124,10 @@ def pr_contexts(api, binding):
 
 def verify_required_pr_checks(api, binding):
     required = required_policy(api, binding["repository"])
+    contexts = pr_contexts(api, binding)
+    now = datetime.now(UTC)
     matched = {}
-    for item in pr_contexts(api, binding):
+    for item in contexts:
         name = item.get("name", item.get("context"))
         if not isinstance(name, str) or name not in required or item.get("isRequired") is not True:
             continue
@@ -139,16 +146,50 @@ def verify_required_pr_checks(api, binding):
             or (item.get("status") == "COMPLETED" and item.get("conclusion") == "SUCCESS"),
             "required_pr_check_failed",
         )
-        matched[name] = pending
+        if not pending:
+            try:
+                completed = timestamp(item.get("completedAt"))
+            except ValueError as error:
+                raise Refused("required_pr_check_time_unavailable") from error
+            require(
+                now - timedelta(days=7) <= completed <= now + timedelta(minutes=1),
+                "required_pr_check_stale",
+            )
+        matched[name] = item
     require(matched.keys() == required.keys(), "required_pr_checks_missing")
-    require(not any(matched.values()), "required_pr_checks_pending")
+    require(
+        all(item["status"] == "COMPLETED" for item in matched.values()),
+        "required_pr_checks_pending",
+    )
+    return matched
+
+
+def required_check_evidence(binding, matched):
+    root = f"https://github.com/{binding['repository']}"
+    evidence = []
+    for name, item in sorted(matched.items()):
+        suite = item["checkSuite"]
+        run = positive_id(suite["workflowRun"].get("databaseId"))
+        job = positive_id(item.get("databaseId"))
+        url = f"{root}/actions/runs/{run}/job/{job}"
+        require(
+            str(item.get("detailsUrl")).lower() == url.lower(), "required_pr_check_link_changed"
+        )
+        evidence.append(
+            {
+                "name": name,
+                "app_id": suite["app"]["databaseId"],
+                "url": url,
+                "completed_at": item["completedAt"],
+            }
+        )
+    return evidence
 
 
 def wait_for_required_pr_checks(api, binding, deadline, *, clock=time.monotonic, sleep=time.sleep):
     while True:
         try:
-            verify_required_pr_checks(api, binding)
-            return
+            return verify_required_pr_checks(api, binding)
         except Refused as error:
             remaining = deadline - clock()
             if str(error) not in WAITABLE or remaining <= 0:

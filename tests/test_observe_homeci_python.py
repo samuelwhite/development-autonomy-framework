@@ -6,6 +6,8 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from copy import deepcopy
+from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from threading import Barrier
 from types import SimpleNamespace
@@ -19,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 import live_python_pilot as live  # noqa: E402
 import observe_homeci_python as observer  # noqa: E402
+import prepare_python_pilot as packet_generator  # noqa: E402
 import publish_python_draft as publisher  # noqa: E402
 import required_pr_checks as checks  # noqa: E402
 
@@ -101,8 +104,8 @@ def make_evidence(*, candidate=HEAD, pr=7, run_id=100, shared=False):
         {
             "schema_version": 1,
             "plan_sha256": digest(binding),
-            "milestone_id": "m1",
-            "attempt_id": "attempt-1" if not shared else f"pilot-{pr}",
+            "milestone_id": "shared-python-approvals" if shared else "m1",
+            "attempt_id": "attempt-1" if not shared else f"pilot-{pr}-1",
             "repository": DAF,
             "baseline_sha": BASE,
             "instruction": binding["intent"],
@@ -491,11 +494,14 @@ def live_pilot(tmp_path, evidence):
 def make_live_pilot(tmp_path, evidence):
     bundle, binding, responses = evidence
     pr = binding["candidate_pr"]
-    responses[f"{DAF_ROOT}/pulls/{pr}"].update(state="open", merged=False, draft=True)
+    responses[f"{DAF_ROOT}/pulls/{pr}"].update(
+        state="open", merged=False, draft=True, title=binding["intent"]
+    )
     forge_main = FORGE_ROOT + "/git/ref/heads/main"
     responses[forge_main] = {"ref": "refs/heads/main", "object": {"sha": VALIDATOR}}
     workflow = FORGE_ROOT + "/actions/workflows/42"
     responses[workflow] = {"id": 42, "path": observer.WORKFLOW, "state": "active"}
+    responses[FORGE_ROOT + "/actions/workflows/daf-python-candidate.yml"] = responses[workflow]
     responses[RULES] = []
     responses[PROTECTION] = {
         "contexts": [CONTEXT],
@@ -509,10 +515,13 @@ def make_live_pilot(tmp_path, evidence):
             "isRequired": True,
             "status": "COMPLETED",
             "conclusion": "SUCCESS",
+            "completedAt": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "databaseId": 501,
+            "detailsUrl": f"https://github.com/{DAF}/actions/runs/500/job/501",
             "checkSuite": {
                 "app": {"databaseId": 15368},
                 "commit": {"oid": head},
-                "workflowRun": {"event": "pull_request"},
+                "workflowRun": {"event": "pull_request", "databaseId": 500},
             },
         }
     ]
@@ -685,6 +694,7 @@ def test_publisher_reuses_exact_draft_and_reports_missing_pr_checks(live_pilot, 
     body = tmp_path / "body.md"
     body.write_text("Exact reviewed candidate.", encoding="utf-8")
     drafts = []
+    ready = pilot.contexts["nodes"]
     pilot.contexts.update(nodes=[], totalCount=0)
 
     def api(path, data=None):
@@ -718,7 +728,128 @@ def test_publisher_reuses_exact_draft_and_reports_missing_pr_checks(live_pilot, 
         assert publisher.main(args, api=api) == 2
         result = json.loads(capsys.readouterr().out)
         assert (result["candidate_pr"], result["reason"]) == (7, "required_pr_checks_missing")
+    pilot.contexts.update(nodes=ready, totalCount=1)
+    assert publisher.main(args, api=api) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["state"] == "draft_checks_passed"
+    assert result["intent"] == pilot.binding["intent"]
+    assert result["required_checks"] == [
+        {
+            "name": CONTEXT,
+            "app_id": 15368,
+            "url": ready[0]["detailsUrl"],
+            "completed_at": ready[0]["completedAt"],
+        }
+    ]
     assert len(drafts) == 1 and not pilot.posts and not pilot.database.exists()
+
+
+@pytest.fixture
+def packet_inputs(tmp_path):
+    output = tmp_path / "packet"
+    pilot = make_live_pilot(output / "live-journal", make_evidence(shared=True))
+    publication = {
+        "state": "draft_checks_passed",
+        **{
+            name: pilot.binding[name]
+            for name in (
+                "repository",
+                "candidate_pr",
+                "baseline_sha",
+                "candidate_sha",
+                "intent",
+            )
+        },
+        "required_checks": [
+            {
+                "name": CONTEXT,
+                "app_id": 15368,
+                "url": f"https://github.com/{DAF}/actions/runs/500/job/501",
+                "completed_at": pilot.contexts["nodes"][0]["completedAt"],
+            }
+        ],
+    }
+    return pilot, publication, output
+
+
+def test_generated_packet_requires_approval_and_feeds_operator(packet_inputs, monkeypatch, capsys):
+    pilot, publication, output = packet_inputs
+    proposal = packet_generator.generate(publication, FORGE, VALIDATOR, output, api=pilot.api)
+    files = {path.name: path.read_bytes() for path in output.glob("*.json")}
+    assert len(files) == 4
+    assert proposal == packet_generator.generate(
+        publication, FORGE, VALIDATOR, output, api=pilot.api
+    )
+    assert files == {path.name: path.read_bytes() for path in output.glob("*.json")}
+    assert json.loads(files["binding.json"]) == pilot.binding
+    assert json.loads(files["task.json"]) == pilot.bundle
+    assert proposal["approval_sha256"] == digest(json.loads(files["approval.json"]))
+    assert proposal["publication"] == publication
+    assert proposal["state"] == "approval_required"
+    assert not pilot.posts and not any(pilot.database.parent.iterdir())
+    monkeypatch.setattr(live, "execute", partial(live.execute, api=pilot.api))
+    args = [*proposal["argv"][2:], "--wait-seconds", "0"]
+    assert live.main(args) == 2
+    assert json.loads(capsys.readouterr().out)["reason"] == "invalid_digest"
+    assert not pilot.posts and not pilot.database.exists()
+    args[args.index(packet_generator.APPROVED_DIGEST)] = proposal["approval_sha256"]
+    job = pilot.contexts["nodes"][0]
+    job["checkSuite"]["workflowRun"]["event"] = "workflow_dispatch"
+    assert live.main(args) == 2
+    assert json.loads(capsys.readouterr().out)["reason"] == "required_pr_check_source_mismatch"
+    assert not pilot.posts and not pilot.database.exists()
+    job["checkSuite"]["workflowRun"]["event"] = "pull_request"
+    assert live.main(args) == 0
+    assert json.loads(capsys.readouterr().out)["run_attempt"] == 1
+    assert live.main(args) == 0
+    assert len(pilot.posts) == 1
+
+
+@pytest.mark.parametrize(
+    ("fault", "reason"),
+    [
+        ("head", "wrong_pr_revision"),
+        ("baseline", "candidate_main_revision_changed"),
+        ("check_age", "required_pr_check_stale"),
+        ("check_changed", "published_pr_check_evidence_changed"),
+        ("manual", "required_pr_check_source_mismatch"),
+        ("record", "python_policy_binding_mismatch"),
+    ],
+)
+def test_packet_refuses_changed_evidence(packet_inputs, fault, reason):
+    pilot, publication, output = packet_inputs
+    if fault == "head":
+        pilot.responses[PR]["head"]["sha"] = MERGE
+    elif fault == "baseline":
+        pilot.responses[MAIN]["object"]["sha"] = MERGE
+    elif fault == "check_age":
+        pilot.contexts["nodes"][0]["completedAt"] = (
+            datetime.now(UTC) - timedelta(days=8)
+        ).strftime("%Y-%m-%dT%H:%M:%SZ")
+    elif fault == "check_changed":
+        publication["required_checks"][0]["completed_at"] = "2026-01-01T00:00:00Z"
+    elif fault == "manual":
+        pilot.contexts["nodes"][0]["checkSuite"]["workflowRun"]["event"] = "workflow_dispatch"
+    elif fault == "record":
+        path = pilot.binding["approval_record_path"]
+        blob = pilot.responses[f"{FORGE_ROOT}/contents/{path}?ref={VALIDATOR}"]
+        policy = json.loads(base64.b64decode(blob["content"]))
+        policy["candidate_sha"] = MERGE
+        blob["content"] = base64.b64encode(json.dumps(policy).encode()).decode()
+    with pytest.raises(Refused, match=f"^{reason}$"):
+        packet_generator.generate(publication, FORGE, VALIDATOR, output, api=pilot.api)
+    assert not pilot.posts and not output.exists()
+
+
+def test_packet_refuses_a_conflicting_journal(packet_inputs):
+    pilot, publication, output = packet_inputs
+    packet_generator.generate(publication, FORGE, VALIDATOR, output, api=pilot.api)
+    conflicting = {**pilot.binding, "task_sha256": "e" * 64}
+    live.reservation(pilot.database, conflicting, create=True)
+    journal = pilot.database.read_bytes()
+    with pytest.raises(Refused, match="^conflicting_pilot_journal$"):
+        packet_generator.generate(publication, FORGE, VALIDATOR, output, api=pilot.api)
+    assert pilot.database.read_bytes() == journal and not pilot.posts
 
 
 @pytest.mark.parametrize("restart", [False, True])

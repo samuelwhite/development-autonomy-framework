@@ -13,7 +13,11 @@ if __name__ == "__main__":
 from github_evidence import obj  # noqa: E402
 from homeci_candidate import check_main, gh_api  # noqa: E402
 from observe_homeci_python import candidate_identity  # noqa: E402
-from required_pr_checks import required_policy, wait_for_required_pr_checks  # noqa: E402
+from required_pr_checks import (  # noqa: E402
+    required_check_evidence,
+    required_policy,
+    wait_for_required_pr_checks,
+)
 
 from daf.contract import Refused, require, sha  # noqa: E402
 from daf.external_receipts import validate_repository  # noqa: E402
@@ -65,6 +69,7 @@ def draft_binding(api, repository, branch, head, baseline, title, body):
         "candidate_pr": positive_id(pr.get("number")),
         "candidate_sha": head,
         "baseline_sha": baseline,
+        "intent": pr.get("title"),
     }
     require(obj(pr.get("head")).get("ref") == branch, "candidate_branch_revision_changed")
     verify_published_draft(api, binding)
@@ -96,8 +101,11 @@ def main(argv=None, *, api=gh_api):
             args.body_file.read_text(encoding="utf-8"),
         )
         result.update(binding)
-        wait_for_required_pr_checks(api, binding, deadline=time.monotonic() + args.wait_seconds)
+        matched = wait_for_required_pr_checks(
+            api, binding, deadline=time.monotonic() + args.wait_seconds
+        )
         verify_published_draft(api, binding)
+        result["required_checks"] = required_check_evidence(binding, matched)
     except (Refused, OSError) as error:
         reason = str(error) if isinstance(error, Refused) else "draft_body_unavailable"
         print(json.dumps({**result, "state": "blocked", "reason": reason}))

@@ -125,7 +125,7 @@ def check_binding(bundle, value, allowed_validator):
     return binding
 
 
-def read_blob(get, root, path, revision, expected):
+def blob_bytes(get, root, path, revision):
     response = obj(get(f"{root}/contents/{path}?ref={revision}"))
     require(
         response.get("type") == "file"
@@ -134,7 +134,11 @@ def read_blob(get, root, path, revision, expected):
         and isinstance(response.get("content"), str),
         "wrong_evidence_file",
     )
-    raw = base64.b64decode(response["content"].replace("\n", ""), validate=True)
+    return base64.b64decode(response["content"].replace("\n", ""), validate=True)
+
+
+def read_blob(get, root, path, revision, expected):
+    raw = blob_bytes(get, root, path, revision)
     require(hashlib.sha256(raw).hexdigest() == expected, "evidence_blob_digest_mismatch")
     return raw
 
