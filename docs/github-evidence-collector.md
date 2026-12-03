@@ -375,7 +375,21 @@ python scripts/live_python_pilot.py task.json binding.json approval.json --appro
 ```
 
 The command checks the draft, current baseline, active workflow and pinned
-validator inputs before reserving the single dispatch. It then invokes the
+validator inputs before reserving the single dispatch. It also reads GitHub's
+required status-check policy for `main` and the exact draft's check rollup.
+Every required check must be successful, reported by the app pinned in branch
+protection and attached to the current PR head by a `pull_request` workflow.
+Manual CI on the same commit cannot satisfy this gate. If the credential
+cannot read the policy, the policy does not pin a source, or a ruleset adds
+requirements the operator cannot verify, the command stops.
+
+The operator uses the same wait budget for PR checks and run observation. It
+waits with reads for missing or pending PR checks and refuses failed,
+conflicting, stale or incomplete evidence. It checks the live policy, draft
+head and pinned baseline again before sending. An existing reservation
+continues to support read-only observation.
+
+The command invokes the
 observer and exports the Mission Control history automatically. If the reply
 is lost, the history records the interruption. The command keeps looking for
 the original attempt using GitHub reads. After a restart, use the same command
@@ -386,6 +400,23 @@ from 0 to 1200 to change it. A verified attempt exits 0 and stops at draft
 review. A pending run exits 1. Blocked or still unobservable evidence exits 2.
 An ambiguous run stays blocked. The snapshot follows the same authenticated
 read-only setup described above.
+
+### Publish a Python pilot draft
+
+Push the exact reviewed candidate to its branch, then use the same authenticated
+GitHub CLI session to create or resume its draft and verify PR check attachment.
+
+```text
+python scripts/publish_python_draft.py --repository OWNER/REPO --branch BRANCH --head CANDIDATE_SHA --baseline BASE_SHA --title TITLE --body-file BODY.md
+```
+
+Draft creation uses GitHub's regular pull request endpoint, so GitHub can
+schedule the existing `pull_request` workflow. It preserves the draft and
+reports its number if checks fail to attach or pass within `--wait-seconds`.
+Resume the same command to read the existing draft. If GitHub never created a
+PR workflow run, investigate that event rather than substituting a manually
+dispatched run. The credential must be able to read protection and create the
+draft. The publisher uses no Alfred dispatch authority.
 
 ### Shared workflow and reviewed candidate records
 

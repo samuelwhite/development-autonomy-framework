@@ -21,6 +21,7 @@ from observe_homeci_python import (  # noqa: E402
     observe,
 )
 from python_pilot_history import retain  # noqa: E402
+from required_pr_checks import verify_required_pr_checks, wait_for_required_pr_checks  # noqa: E402
 
 from daf.contract import Refused, digest, keys, require, sha  # noqa: E402
 from daf.receipt_bridge import journal_directory, local_path, read_document  # noqa: E402
@@ -50,7 +51,7 @@ def journal_for(value, approved_digest, binding):
     return journal_directory(directory, "homeci.sqlite")
 
 
-def dispatch_if_new(database, binding, api):
+def dispatch_if_new(database, binding, api, deadline):
     try:
         reservation(database, binding, require_existing=True)
     except Refused as error:
@@ -78,12 +79,17 @@ def dispatch_if_new(database, binding, api):
         and active.get("state") == "active",
         "wrong_validator_workflow",
     )
+    wait_for_required_pr_checks(api, binding, deadline, clock=time.monotonic, sleep=time.sleep)
     require(find_dispatch(api, forge, binding) is None, "unreserved_dispatch_present")
+    identity = candidate_identity(api, root, binding)
+    require(identity[0] == 1 and identity[2] is None, "candidate_changed_before_reservation")
+    check_main(api, forge, binding["forge_revision"], "validator_main_revision_changed")
     new, _ = reservation(database, binding, create=True, exclusive=True)
     if not new:
         return None
 
     # Commit the one dispatch intent before calling GitHub. Any ambiguity is read-only.
+    verify_required_pr_checks(api, binding)
     require(
         candidate_identity(api, root, binding) == identity,
         "candidate_changed_before_dispatch",
@@ -119,7 +125,8 @@ def execute(
     require(type(wait_seconds) is int and 0 <= wait_seconds <= 1200, "invalid_wait_seconds")
     binding = check_binding(bundle, value, allowed_validator)
     journal = journal_for(approval, approval_sha256, binding)
-    interruption = dispatch_if_new(journal / "homeci.sqlite", binding, api)
+    deadline = time.monotonic() + wait_seconds
+    interruption = dispatch_if_new(journal / "homeci.sqlite", binding, api, deadline)
     if interruption:
         retain(
             journal,
@@ -135,7 +142,6 @@ def execute(
     def read():
         return observe(bundle, binding, allowed_validator, None, api, journal=journal)
 
-    deadline = time.monotonic() + wait_seconds
     while True:
         result = retain(journal, bundle, binding, read)
         remaining = deadline - time.monotonic()
