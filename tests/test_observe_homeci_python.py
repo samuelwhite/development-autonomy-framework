@@ -19,6 +19,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 import live_python_pilot as live  # noqa: E402
 import observe_homeci_python as observer  # noqa: E402
+import publish_python_draft as publisher  # noqa: E402
+import required_pr_checks as checks  # noqa: E402
 
 DAF = "example/daf"
 FORGE = "example/private-validation"
@@ -32,6 +34,9 @@ JOBS = ATTEMPT + "/jobs?per_page=100"
 ARTIFACTS = RUN + "/artifacts?per_page=100"
 LISTING = f"{FORGE_ROOT}/actions/runs?head_sha={VALIDATOR}&event=workflow_dispatch&per_page=100"
 MAIN = DAF_ROOT + "/git/ref/heads/main"
+RULES = DAF_ROOT + "/rules/branches/main?per_page=100"
+PROTECTION = DAF_ROOT + "/branches/main/protection/required_status_checks"
+CONTEXT = "offline (ubuntu-latest, 3.12)"
 
 
 @pytest.fixture
@@ -491,6 +496,41 @@ def make_live_pilot(tmp_path, evidence):
     responses[forge_main] = {"ref": "refs/heads/main", "object": {"sha": VALIDATOR}}
     workflow = FORGE_ROOT + "/actions/workflows/42"
     responses[workflow] = {"id": 42, "path": observer.WORKFLOW, "state": "active"}
+    responses[RULES] = []
+    responses[PROTECTION] = {
+        "contexts": [CONTEXT],
+        "checks": [{"context": CONTEXT, "app_id": 15368}],
+    }
+    head = binding["candidate_sha"]
+    nodes = [
+        {
+            "__typename": "CheckRun",
+            "name": CONTEXT,
+            "isRequired": True,
+            "status": "COMPLETED",
+            "conclusion": "SUCCESS",
+            "checkSuite": {
+                "app": {"databaseId": 15368},
+                "commit": {"oid": head},
+                "workflowRun": {"event": "pull_request"},
+            },
+        }
+    ]
+    contexts = {"totalCount": 1, "pageInfo": {"hasNextPage": False}, "nodes": nodes}
+    github_pr = {
+        "number": pr,
+        "state": "OPEN",
+        "isDraft": True,
+        "headRefOid": head,
+        "baseRefOid": BASE,
+        "baseRefName": "main",
+        "commits": {
+            "nodes": [{"commit": {"oid": head, "statusCheckRollup": {"contexts": contexts}}}]
+        },
+    }
+    responses["/graphql"] = {
+        "data": {"repository": {"nameWithOwner": DAF, "pullRequest": github_pr}}
+    }
     approval = {"schema_version": 1, "binding_sha256": digest(binding), "journal": str(tmp_path)}
     database = tmp_path / "homeci.sqlite"
     posts = []
@@ -500,6 +540,12 @@ def make_live_pilot(tmp_path, evidence):
     run_id = responses[listing]["workflow_runs"][0]["id"]
 
     def api(path, data=None):
+        if path == "/graphql":
+            assert data == {
+                "query": checks.PR_CHECKS,
+                "variables": {"owner": "example", "repo": "daf", "number": pr},
+            }
+            return responses[path]
         if data is not None:
             assert path == workflow + "/dispatches"
             assert live.reservation(database, binding, require_existing=True) == (False, None)
@@ -538,6 +584,8 @@ def make_live_pilot(tmp_path, evidence):
         database=database,
         dispatch=dispatch,
         posts=posts,
+        github_pr=github_pr,
+        contexts=contexts,
         api=api,
         run=run,
     )
@@ -553,6 +601,124 @@ def test_approved_pilot_keeps_draft_and_uses_one_dispatch(live_pilot):
     history = json.loads(Path(first["history_file"]).read_text(encoding="utf-8"))["history"]
     assert [event["state"] for event in history] == ["accepted"]
     assert len(live_pilot.posts) == 1
+
+
+def test_live_pilot_waits_for_attached_checks_before_reserving(live_pilot, monkeypatch):
+    pilot = live_pilot
+    check = pilot.contexts["nodes"][0]
+    pilot.contexts.update(nodes=[], totalCount=0)
+    now = 0
+
+    def advance(seconds):
+        nonlocal now
+        assert seconds == 10 and not pilot.posts and not pilot.database.exists()
+        now += seconds
+        if now == 10:
+            check.update(status="IN_PROGRESS", conclusion=None)
+            pilot.contexts.update(nodes=[check], totalCount=1)
+        else:
+            assert now == 20
+            check.update(status="COMPLETED", conclusion="SUCCESS")
+
+    monkeypatch.setattr(live, "time", SimpleNamespace(monotonic=lambda: now, sleep=advance))
+    assert pilot.run(wait_seconds=20)["state"] == "accepted"
+    assert now == 20 and len(pilot.posts) == 1
+    pilot.run()
+    assert len(pilot.posts) == 1
+
+
+@pytest.mark.parametrize(
+    ("case", "reason"),
+    [
+        ("absent", "required_pr_checks_missing"),
+        ("manual", "required_pr_check_source_mismatch"),
+        ("updated_head", "required_pr_checks_pr_changed"),
+        ("failed", "required_pr_check_failed"),
+        ("stale_suite", "required_pr_check_source_mismatch"),
+        ("wrong_app", "required_pr_check_source_mismatch"),
+        ("partial", "partial_or_malformed_listing"),
+        ("unavailable_policy", "required_pr_check_policy_unavailable"),
+    ],
+)
+def test_required_pr_check_refusal_leaves_no_reservation(live_pilot, case, reason):
+    pilot = live_pilot
+    check = pilot.contexts["nodes"][0]
+    if case == "absent":
+        pilot.contexts.update(nodes=[], totalCount=0)
+    elif case == "manual":
+        check["checkSuite"]["workflowRun"]["event"] = "workflow_dispatch"
+    elif case == "updated_head":
+        pilot.github_pr["headRefOid"] = MERGE
+    elif case == "failed":
+        check["conclusion"] = "FAILURE"
+    elif case == "stale_suite":
+        check["checkSuite"]["commit"]["oid"] = MERGE
+    elif case == "wrong_app":
+        check["checkSuite"]["app"]["databaseId"] = 12
+    elif case == "partial":
+        pilot.contexts["pageInfo"]["hasNextPage"] = True
+
+    def api(path, data=None):
+        if case == "unavailable_policy" and path == PROTECTION:
+            raise Refused("github_request_failed")
+        return pilot.api(path, data)
+
+    with pytest.raises(Refused, match=f"^{reason}$"):
+        live.execute(
+            pilot.bundle,
+            pilot.binding,
+            pilot.approval,
+            digest(pilot.approval),
+            FORGE,
+            wait_seconds=0,
+            api=api,
+        )
+    assert not pilot.posts and not pilot.database.exists()
+
+
+def test_publisher_reuses_exact_draft_and_reports_missing_pr_checks(live_pilot, tmp_path, capsys):
+    pilot = live_pilot
+    branch = "codex/candidate"
+    pull = pilot.responses[PR]
+    pull.update(number=7)
+    pull["head"]["ref"] = branch
+    body = tmp_path / "body.md"
+    body.write_text("Exact reviewed candidate.", encoding="utf-8")
+    drafts = []
+    pilot.contexts.update(nodes=[], totalCount=0)
+
+    def api(path, data=None):
+        if path == f"{DAF_ROOT}/git/ref/heads/{branch}":
+            return {"ref": f"refs/heads/{branch}", "object": {"sha": HEAD}}
+        if path.startswith(f"{DAF_ROOT}/pulls?"):
+            return drafts
+        if path == f"{DAF_ROOT}/pulls":
+            assert data["draft"] is True and data["head"] == branch and data["base"] == "main"
+            drafts.append(pull)
+            return pull
+        return pilot.api(path, data)
+
+    args = [
+        "--repository",
+        DAF,
+        "--branch",
+        branch,
+        "--head",
+        HEAD,
+        "--baseline",
+        BASE,
+        "--title",
+        "Candidate",
+        "--body-file",
+        str(body),
+        "--wait-seconds",
+        "0",
+    ]
+    for _ in range(2):
+        assert publisher.main(args, api=api) == 2
+        result = json.loads(capsys.readouterr().out)
+        assert (result["candidate_pr"], result["reason"]) == (7, "required_pr_checks_missing")
+    assert len(drafts) == 1 and not pilot.posts and not pilot.database.exists()
 
 
 @pytest.mark.parametrize("restart", [False, True])
@@ -729,11 +895,47 @@ def test_live_pilot_refuses_before_any_dispatch(live_pilot, tmp_path, case):
 
 def test_live_pilot_does_not_send_if_forge_moves_after_reservation(live_pilot):
     pilot = live_pilot
-    pilot.responses[FORGE_ROOT + "/git/ref/heads/main"]["object"]["sha"] = MERGE
+    forge_main = FORGE_ROOT + "/git/ref/heads/main"
+
+    def api(path, data=None):
+        if path == forge_main and pilot.database.exists():
+            return {"ref": "refs/heads/main", "object": {"sha": MERGE}}
+        return pilot.api(path, data)
+
     with pytest.raises(Refused, match="^validator_main_revision_changed$"):
-        pilot.run()
+        live.execute(
+            pilot.bundle,
+            pilot.binding,
+            pilot.approval,
+            digest(pilot.approval),
+            FORGE,
+            wait_seconds=0,
+            api=api,
+        )
     assert pilot.run()["reason"] == "reserved_run_not_observed"
     assert pilot.posts == []
+
+
+def test_candidate_drift_after_green_pr_checks_blocks_before_reservation(live_pilot):
+    pilot = live_pilot
+
+    def api(path, data=None):
+        response = pilot.api(path, data)
+        if path == "/graphql":
+            pilot.responses[PR]["head"]["sha"] = MERGE
+        return response
+
+    with pytest.raises(Refused, match="^wrong_pr_revision$"):
+        live.execute(
+            pilot.bundle,
+            pilot.binding,
+            pilot.approval,
+            digest(pilot.approval),
+            FORGE,
+            wait_seconds=0,
+            api=api,
+        )
+    assert not pilot.posts and not pilot.database.exists()
     assert live.reservation(pilot.database, pilot.binding) == (False, None)
 
 
@@ -749,7 +951,7 @@ def test_two_approved_operators_can_only_start_one_dispatch(live_pilot):
 
     with ThreadPoolExecutor(max_workers=2) as executor:
         futures = [
-            executor.submit(live.dispatch_if_new, pilot.database, pilot.binding, api)
+            executor.submit(live.dispatch_if_new, pilot.database, pilot.binding, api, 0)
             for _ in range(2)
         ]
         assert [future.result(timeout=15) for future in futures] == [None, None]
