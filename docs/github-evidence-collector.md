@@ -418,6 +418,30 @@ PR workflow run, investigate that event rather than substituting a manually
 dispatched run. The credential must be able to read protection and create the
 draft. The publisher uses no Alfred dispatch authority.
 
+### Prepare the Python pilot packet
+
+Save the publisher's successful JSON output as `publication.json`. It contains
+the exact draft, title, and required check links, source app IDs, and completion
+times. Once the Forge record is active, prepare the proposal in a new directory
+under a private local parent.
+
+```text
+python scripts/prepare_python_pilot.py --publication publication.json --allow-validator OWNER/REPO --forge-revision ACTIVE_FORGE_SHA --output-dir PRIVATE_PACKET_DIRECTORY
+```
+
+Preparation rechecks GitHub's current protected check evidence, the pinned
+draft and baseline, and the active Forge workflow, record and trusted test.
+It writes `task.json`, `binding.json`, `approval.json`, `packet.json`, and a
+dedicated `live-journal`. Repeat the command with identical evidence and
+destination to verify and reuse the same files. Changed evidence or conflicting
+packet or journal contents are refused.
+
+Review the proposal and obtain separate approval for its exact
+`approval_sha256`. Substitute the independently supplied digest for
+`APPROVED_SHA256` in the packet's command or argument list. Preparing the
+packet makes no reservation or dispatch. The existing operator verifies the
+approved digest and rechecks the live gates before reserving the attempt.
+
 ### Shared workflow and reviewed candidate records
 
 For a shared Forge workflow revision, the private binding adds
