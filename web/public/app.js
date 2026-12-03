@@ -338,6 +338,7 @@ function documentPilot(item) {
     draft_create_outcome_unknown: 'Draft creation is uncertain. Resume the same attempt to check GitHub.',
     dispatch_outcome_unknown: 'Dispatch is uncertain. Resume the same attempt to look for the original run.',
     reserved_run_not_observed: 'The reserved run is not visible in GitHub yet.',
+    reserved_run_missing_from_listing: 'GitHub has yet to list the reserved run for this workflow.',
     python_pilot_history_run_changed: 'The observed run differs from the run retained for this attempt.',
     wrong_workflow_dispatch: 'Run metadata is incomplete or differs from the approved dispatch.',
     focused_test_failed: 'The focused Python test failed.',

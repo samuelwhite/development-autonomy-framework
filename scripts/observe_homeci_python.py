@@ -233,7 +233,7 @@ def dispatch_title(binding):
     return title
 
 
-def find_dispatch(get, root, binding):
+def find_dispatch(get, root, binding, *, expected_run_id=None):
     head = binding["forge_revision"]
     shared = "approval_record_path" in binding
     workflow = binding["workflow_id"]
@@ -244,11 +244,14 @@ def find_dispatch(get, root, binding):
     related = [
         item
         for item in complete(listing.get("workflow_runs"), listing.get("total_count"))
-        if item.get("workflow_id") == binding["workflow_id"]
-        and isinstance(item.get("display_title"), str)
-        and (
-            item["display_title"].startswith(prefix)
-            or (shared and item["display_title"].endswith(record))
+        if (expected_run_id is not None and item.get("id") == expected_run_id)
+        or (
+            item.get("workflow_id") == workflow
+            and isinstance(item.get("display_title"), str)
+            and (
+                item["display_title"].startswith(prefix)
+                or (shared and item["display_title"].endswith(record))
+            )
         )
     ]
     if not related:
@@ -256,7 +259,8 @@ def find_dispatch(get, root, binding):
     require(len(related) == 1, "run_listing_does_not_match_single_attempt")
     (dispatch,) = related
     require(
-        dispatch["display_title"] == dispatch_title(binding)
+        dispatch.get("workflow_id") == workflow
+        and dispatch.get("display_title") == dispatch_title(binding)
         and (not shared or dispatch.get("head_sha") == head),
         "run_listing_does_not_match_single_attempt",
     )
@@ -399,10 +403,10 @@ def observe(bundle, value, allowed_validator, run_id, get, *, journal=None):
             evidence_url=f"https://github.com/{binding['forge_repository']}/actions/runs/{run_id}/attempts/1",
         )
         inspect_run(get, forge, binding, run_id, result)
-        require(
-            find_dispatch(get, forge, binding) == run_id,
-            "run_listing_does_not_match_single_attempt",
-        )
+        listed_run = find_dispatch(get, forge, binding, expected_run_id=run_id)
+        if journal is not None:
+            require(listed_run is not None, "reserved_run_missing_from_listing")
+        require(listed_run == run_id, "run_listing_does_not_match_single_attempt")
         require(
             candidate_identity(get, root, binding) == candidate,
             "candidate_changed_during_observation",

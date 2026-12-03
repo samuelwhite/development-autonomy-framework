@@ -587,6 +587,100 @@ def test_live_pilot_observes_lost_response_without_dispatch_retry(live_pilot, mo
     assert len(live_pilot.posts) == 1
 
 
+@pytest.mark.parametrize("listing_recovers", [True, False])
+def test_live_pilot_rechecks_temporarily_unlisted_run(tmp_path, monkeypatch, listing_recovers):
+    pilot = make_live_pilot(tmp_path, make_evidence(shared=True))
+    for endpoint in (RUN, ATTEMPT):
+        pilot.responses[endpoint].update(status="queued", conclusion=None)
+    now = 0
+
+    def api(path, data=None):
+        if path == shared_listing() and pilot.posts and (not listing_recovers or now == 0):
+            assert live.reservation(pilot.database, pilot.binding) == (False, 100)
+            return {"total_count": 0, "workflow_runs": []}
+        return pilot.api(path, data)
+
+    def advance(seconds):
+        nonlocal now
+        assert seconds == 10 and now == 0
+        now += seconds
+        for endpoint in (RUN, ATTEMPT):
+            pilot.responses[endpoint].update(status="completed", conclusion="success")
+
+    monkeypatch.setattr(live, "time", SimpleNamespace(monotonic=lambda: now, sleep=advance))
+    result = live.execute(
+        pilot.bundle,
+        pilot.binding,
+        pilot.approval,
+        digest(pilot.approval),
+        FORGE,
+        wait_seconds=10,
+        api=api,
+    )
+
+    assert now == 10
+    assert len(pilot.posts) == 1
+    assert live.reservation(pilot.database, pilot.binding) == (False, 100)
+    history = json.loads(Path(result["history_file"]).read_bytes())["history"]
+    assert history[0]["state"] == "blocked"
+    assert history[0]["reason"] == "reserved_run_missing_from_listing"
+    assert all((event["run_id"], event["run_attempt"]) == (100, 1) for event in history)
+    if listing_recovers:
+        assert [event["state"] for event in history] == ["blocked", "accepted"]
+        assert (result["state"], result["job_id"], result["pr_state"]) == ("accepted", 200, "draft")
+    else:
+        assert result["state"] == "blocked"
+        assert result["reason"] == "reserved_run_missing_from_listing"
+
+
+@pytest.mark.parametrize(
+    ("case", "reason"),
+    [
+        ("conflict", "run_listing_does_not_match_single_attempt"),
+        ("wrong_title", "run_listing_does_not_match_single_attempt"),
+        ("wrong_workflow", "run_listing_does_not_match_single_attempt"),
+        ("duplicate", "run_listing_does_not_match_single_attempt"),
+        ("rerun", "unexpected_additional_run_attempt"),
+        ("partial", "partial_or_malformed_listing"),
+    ],
+)
+def test_live_pilot_does_not_retry_disputed_listing(tmp_path, monkeypatch, case, reason):
+    pilot = make_live_pilot(tmp_path, make_evidence(shared=True))
+
+    def api(path, data=None):
+        response = pilot.api(path, data)
+        if path != shared_listing() or not pilot.posts:
+            return response
+        original = response["workflow_runs"][0]
+        if case == "conflict":
+            return {"workflow_runs": [{**original, "id": 101}], "total_count": 1}
+        if case == "wrong_title":
+            return {"workflow_runs": [{**original, "display_title": "Other run"}], "total_count": 1}
+        if case == "wrong_workflow":
+            return {"workflow_runs": [{**original, "workflow_id": 43}], "total_count": 1}
+        if case == "duplicate":
+            return {"workflow_runs": [original, {**original, "id": 101}], "total_count": 2}
+        if case == "rerun":
+            return {"workflow_runs": [{**original, "run_attempt": 2}], "total_count": 1}
+        return {"workflow_runs": [], "total_count": 1}
+
+    def unexpected_retry(_seconds):
+        pytest.fail("Disputed evidence must block without retrying")
+
+    monkeypatch.setattr(live, "time", SimpleNamespace(monotonic=lambda: 0, sleep=unexpected_retry))
+    result = live.execute(
+        pilot.bundle,
+        pilot.binding,
+        pilot.approval,
+        digest(pilot.approval),
+        FORGE,
+        wait_seconds=10,
+        api=api,
+    )
+    assert (result["state"], result["reason"]) == ("blocked", reason)
+    assert len(pilot.posts) == 1
+
+
 @pytest.mark.parametrize(
     "case", ["digest", "binding", "known_run", "old_history", "old_reservation"]
 )
