@@ -215,11 +215,17 @@ def inspect_run(api, root, scope, seal, run_id, window):
         return status, conclusion, updated, created
 
     latest = identity(api(path))
+    status, conclusion, _, created = latest
     original = path + "/attempts/1"
-    require(identity(api(original)) == latest, "victoria_run_changed")
-    if latest[0] != "completed":
+    attempt = identity(api(original))
+    attempt_status, attempt_conclusion, _, attempt_created = attempt
+    require(
+        (attempt_status, attempt_conclusion, attempt_created) == (status, conclusion, created),
+        "victoria_run_changed",
+    )
+    if status != "completed":
         return None
-    require(latest[:2] == ("completed", "success"), "victoria_run_failed")
+    require(conclusion == "success", "victoria_run_failed")
     page = obj(api(original + "/jobs?per_page=100"))
     jobs = complete(page.get("jobs"), page.get("total_count"))
     by_name = {job.get("name"): job for job in jobs}
@@ -258,7 +264,11 @@ def inspect_run(api, root, scope, seal, run_id, window):
         == [("completed", "success")],
         "victoria_stage_step_unverified",
     )
-    require(identity(api(path)) == identity(api(original)) == latest, "victoria_run_changed")
+    # The two endpoints can have distinct update times. Each must stay stable during readback.
+    require(
+        identity(api(path)) == latest and identity(api(original)) == attempt,
+        "victoria_run_changed",
+    )
     return producer_id
 
 

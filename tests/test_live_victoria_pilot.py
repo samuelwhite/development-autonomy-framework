@@ -373,6 +373,44 @@ def test_lost_reply_recovers_exact_receipt_and_never_resends(github):
     assert len(github.posts) == 1
 
 
+def test_stable_run_and_attempt_may_report_different_update_times(github):
+    github.invoke(send=True)
+    github.listing = [github.run]
+    attempt = github.responses[ATTEMPT]
+    attempt["updated_at"] = stamp(pilot.timestamp(attempt["updated_at"]) + timedelta(seconds=1))
+    github.receipt()
+
+    verdict = github.invoke()
+    assert (verdict["state"], verdict["run_id"], verdict["run_attempt"], verdict["job_id"]) == (
+        "accepted",
+        RUN,
+        1,
+        JOB,
+    )
+    assert len(github.posts) == 1
+
+
+@pytest.mark.parametrize("endpoint", [RUN_PATH, ATTEMPT])
+def test_updated_run_or_attempt_during_job_read_is_refused(github, endpoint):
+    changed = github.responses[endpoint]
+
+    def get(path):
+        response = github.api(path)
+        if path == ATTEMPT + "/jobs?per_page=100":
+            updated = pilot.timestamp(changed["updated_at"]) + timedelta(seconds=1)
+            changed["updated_at"] = stamp(updated)
+        return response
+
+    window = pilot.verify_approval(
+        github.binding["signed_approval"],
+        github.scope,
+        github.binding["task_sha256"],
+        github.approver_pin,
+    )
+    with pytest.raises(Refused, match="^victoria_run_changed$"):
+        pilot.inspect_run(get, ROOT, github.scope, github.binding["task_sha256"], RUN, window)
+
+
 def test_dispatch_response_pins_original_even_when_listing_is_delayed(github):
     github.lost = False
     assert github.invoke(send=True)["state"] == "pending"
