@@ -107,7 +107,7 @@ def trusted_producer(public_pem, producer_pin, approver_public_key):
     return key
 
 
-def verify_receipt(directory, expected, key):
+def verify_receipt(directory, expected, key, *, domain=PRODUCER_DOMAIN):
     try:
         raw_claim = read_bytes(directory / "producer.json")
         signature = read_bytes(directory / "producer.sig")
@@ -115,7 +115,7 @@ def verify_receipt(directory, expected, key):
     except FileNotFoundError:
         raise Refused("victoria_receipt_missing") from None
     require(max(len(raw_claim), len(archive)) <= MAX_RECEIPT, "victoria_receipt_too_large")
-    verify_signature(key, signature, PRODUCER_DOMAIN + raw_claim)
+    verify_signature(key, signature, domain + raw_claim)
     claim = keys(
         json.loads(raw_claim), {"schema_version", "identity", "checkout_sha256", "archive_sha256"}
     )
