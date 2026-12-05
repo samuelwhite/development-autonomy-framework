@@ -96,7 +96,7 @@ class RehearsalRoutes(Routes):
         receipt, _ = collect_offline(
             self.fixture, mirror, self.proposal, self.approval, self.record["observation"]
         )
-        receipt.rename(self.root / "receipt")
+        shutil.copytree(receipt, self.root / "receipt")
 
     def admit(self):
         return self.server.admit(
