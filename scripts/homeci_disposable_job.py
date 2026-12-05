@@ -4,10 +4,12 @@ import argparse
 import base64
 import hashlib
 import os
+import re
 import socket
 import stat
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 
@@ -33,6 +35,7 @@ from daf.receipt_bridge import read_bytes, read_document  # noqa: E402
 WORKFLOW = "daf-disposable-docs-v1"
 RUNNER = "home-ci-01"
 TRUSTED_TEST = "scripts/check_merge_gate_document.py"
+CAPACITY_LOCK = Path("/run/homeci-capacity/job.lock")
 
 
 def definition_revision(manifest):
@@ -239,9 +242,139 @@ def check_custody(root):
     )
 
 
+def check_export_parent(export):
+    parent = export.parent
+    require(
+        parent.resolve(strict=True) == parent.absolute()
+        and parent.stat().st_uid == os.geteuid()
+        and stat.S_IMODE(parent.stat().st_mode) == 0o755,
+        "homeci_export_store_untrusted",
+    )
+
+
+@contextmanager
+def capacity(enabled):
+    if not enabled:
+        yield
+        return
+    import fcntl
+    import grp
+
+    fd = os.open(CAPACITY_LOCK, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        info = os.fstat(fd)
+        require(
+            stat.S_ISREG(info.st_mode)
+            and info.st_uid == 0
+            and info.st_gid == grp.getgrnam("homeci-capacity").gr_gid
+            and stat.S_IMODE(info.st_mode) == 0o660,
+            "homeci_capacity_lock_untrusted",
+        )
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Refused("homeci_capacity_busy") from None
+        yield
+    finally:
+        os.close(fd)
+
+
+def prepare_inputs(args):
+    check_custody(args.store)
+    check_export_parent(args.export)
+    policy = gate.active_policy(args.state)
+    require(policy["profile"] == PROFILE and policy["runner"] == RUNNER, "invalid_merge_policy")
+    definition_root = Path(__file__).resolve().parents[1]
+    if args.action == "validate":
+        # A validation-only deployment may examine the preceding pinned native definition.
+        definition_root = args.definition.resolve(strict=True).parent
+    trusted_test = definition(definition_root, read_document(args.definition), policy)
+    proposal = keys(
+        read_document(args.proposal), {"base", "candidate", "candidate_ref", "proposed"}
+    )
+    with TemporaryDirectory(prefix="daf-homeci-git-") as temporary:
+        scope, document = read_checkout(args.bundle, policy, proposal, Path(temporary))
+    effective = gate.approval_window(
+        read_document(args.approval), scope, policy["approver_key_sha256"], gate.clock()
+    )
+    observer_pem = read_bytes(args.observer_public_key)
+    producer_pem = read_bytes(args.producer_public_key)
+    observer = trusted_producer(observer_pem, policy["observation_key_sha256"], effective[3])
+    producer = trusted_producer(producer_pem, policy["producer_key_sha256"], effective[3])
+    require(observer != producer, "homeci_signers_not_independent")
+    return policy, scope, document, effective, trusted_test, observer_pem, producer_pem
+
+
+def execute(args):
+    validation = args.action == "validate"
+    with capacity(args.use_capacity_lock or validation):
+        policy, scope, document, effective, trusted, observer, producer = prepare_inputs(args)
+        if validation:
+            require(not (args.store / "attempt-1").exists(), "homeci_run_already_reserved")
+            require(not args.export.exists(), "homeci_original_export_already_present")
+            return {
+                "state": "validated",
+                "candidate": scope["candidate"],
+                "policy_sha256": scope["policy_sha256"],
+                "approval_sha256": effective[2],
+                "definition_revision": policy["workflow_revision"],
+            }
+        if args.action == "run":
+            test_once(args.store, scope, policy, effective, document, trusted)
+        export = signed_export(
+            args.store / "attempt-1",
+            scope,
+            policy,
+            effective,
+            observer,
+            producer,
+            lambda message: local_signer(args.observer_key, message),
+        )
+        if args.export.exists():
+            require(read_bytes(args.export) == canonical(export).encode(), "homeci_export_changed")
+        else:
+            write_record(args.export, export, mode=0o444)
+        return {"state": "export_ready", "run": export["observation"]["statement"]["run_id"]}
+
+
+def emit(args, diagnostic, *, stdout=None, stderr=None):
+    stdout = sys.stdout if stdout is None else stdout
+    stderr = sys.stderr if stderr is None else stderr
+    try:
+        result = execute(args)
+        status, reason = 0, None
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as error:
+        candidate = str(error) if isinstance(error, Refused) else ""
+        reason = (
+            candidate
+            if re.fullmatch(r"[a-z][a-z0-9_]{0,80}", candidate)
+            else "homeci_run_unavailable"
+        )
+        status = 75 if reason == "homeci_capacity_busy" else 1
+        result = {"state": "refused"}
+    account = os.environ.get("SUDO_USER", "")
+    record = {
+        "schema_version": 1,
+        "action": args.action,
+        "launcher_account": account if re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", account) else None,
+        "effective_uid": os.geteuid(),
+        "completed_at": gate.stamp(gate.clock()),
+        "exit_status": status,
+        "refusal": reason,
+        **result,
+    }
+    if diagnostic:
+        write_record(diagnostic, record, mode=0o444)
+    if reason:
+        print(reason, file=stderr, flush=True)
+    else:
+        print(canonical(result), file=stdout, flush=True)
+    return status
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("run", "recover-export"))
+    parser.add_argument("action", choices=("run", "recover-export", "validate"))
     for name in (
         "bundle",
         "state",
@@ -255,58 +388,26 @@ def main():
         "export",
     ):
         parser.add_argument(f"--{name}", type=Path, required=True)
+    parser.add_argument("--use-capacity-lock", action="store_true")
+    parser.add_argument("--record-diagnostics", action="store_true")
+    parser.add_argument("--diagnostic-dir", type=Path)
     args = parser.parse_args()
     if sys.platform != "linux" or os.geteuid() != 0 or socket.gethostname().split(".")[0] != RUNNER:
         parser.error("Use the reviewed native launcher under guest admin on home-ci-01")
     try:
-        check_custody(args.store)
-        export_parent = args.export.parent
-        require(
-            export_parent.resolve(strict=True) == export_parent.absolute()
-            and export_parent.stat().st_uid == os.geteuid()
-            and stat.S_IMODE(export_parent.stat().st_mode) == 0o755,
-            "homeci_export_store_untrusted",
-        )
-        policy = gate.active_policy(args.state)
-        require(policy["profile"] == PROFILE and policy["runner"] == RUNNER, "invalid_merge_policy")
-        trusted_test = definition(
-            Path(__file__).resolve().parents[1], read_document(args.definition), policy
-        )
-        proposal = keys(
-            read_document(args.proposal), {"base", "candidate", "candidate_ref", "proposed"}
-        )
-        with TemporaryDirectory(prefix="daf-homeci-git-") as temporary:
-            scope, document = read_checkout(args.bundle, policy, proposal, Path(temporary))
-        effective = gate.approval_window(
-            read_document(args.approval), scope, policy["approver_key_sha256"], gate.clock()
-        )
-        observer_pem = read_bytes(args.observer_public_key)
-        producer_pem = read_bytes(args.producer_public_key)
-        observer = trusted_producer(observer_pem, policy["observation_key_sha256"], effective[3])
-        producer = trusted_producer(producer_pem, policy["producer_key_sha256"], effective[3])
-        require(observer != producer, "homeci_signers_not_independent")
-        if args.action == "run":
-            test_once(args.store, scope, policy, effective, document, trusted_test)
-        export = signed_export(
-            args.store / "attempt-1",
-            scope,
-            policy,
-            effective,
-            observer_pem,
-            producer_pem,
-            lambda message: local_signer(args.observer_key, message),
-        )
-        if args.export.exists():
-            require(read_bytes(args.export) == canonical(export).encode(), "homeci_export_changed")
-        else:
-            write_record(args.export, export, mode=0o444)
-        print(
-            canonical(
-                {"state": "export_ready", "run": export["observation"]["statement"]["run_id"]}
-            )
-        )
-        return 0
-    except (OSError, Refused, TypeError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        diagnostic = None
+        if args.action == "validate" or args.record_diagnostics:
+            directory = args.diagnostic_dir or args.export.parent
+            diagnostic = directory / f"{args.action}-diagnostic.json"
+            check_export_parent(diagnostic)
+            if diagnostic.exists():
+                previous = read_document(diagnostic)
+                if args.action == "validate":
+                    print(canonical(previous), flush=True)
+                    return previous["exit_status"]
+                require(False, "homeci_launcher_diagnostic_exists")
+        return emit(args, diagnostic)
+    except (OSError, ValueError, TypeError, KeyError) as error:
         print(
             str(error) if isinstance(error, Refused) else "homeci_run_unavailable", file=sys.stderr
         )

@@ -39,6 +39,24 @@ record. If the signed export was interrupted after the private result
 landed, the packet's `recover-export` command recovers it from
 the original result without starting the test.
 
+## Validation and durable diagnostics
+
+The native `validate` action acquires the existing capacity lock and
+uses the same staged policy, definition, checkout, approval and signer
+pins as launch. It stops before the native reservation, test and export.
+Use the action through a fixed guest launcher, with the same sudo
+identity as the dispatch command. The diagnostic records the effective
+UID, invoking account, exit status and sanitised refusal before writing
+the SSH reply. Read it through the scoped readback after an interrupted
+response. A separate diagnostics directory lets the validator inspect a
+stopped slot without appending files to its audit trail.
+
+For a new provisioned task, invoke `run --use-capacity-lock --record-diagnostics`
+with the normal pinned inputs. This retains the native launch result
+even if the SSH reply is lost. The lock is opened without creating a file
+and verified against its expected owner, group and mode. Busy capacity
+returns exit 75 and `homeci_capacity_busy` before any reservation.
+
 ## Use the existing gate
 
 Verify the signed observation and its checkout/ref binding against the
