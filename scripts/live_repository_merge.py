@@ -10,7 +10,7 @@ import sys
 import time
 from contextlib import closing
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from urllib.parse import urlsplit
 
 if __name__ == "__main__":
@@ -34,6 +34,23 @@ from daf.receipt_bridge import (  # noqa: E402
 
 def raw_hash(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def materialize_observation(path, data):
+    if path.exists():
+        require(read_bytes(path) == data, "retained_observation_changed")
+        return
+    temporary = None
+    try:
+        with NamedTemporaryFile(dir=path.parent, delete=False) as file:
+            temporary = Path(file.name)
+            file.write(data)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 class Journal:
@@ -350,11 +367,7 @@ def execute(task, routes, *, wait_seconds=30):
         when = gate.clock()
         readback = task.observation(observed, when)
         observation_path = local_path(task.root / "observation.json")
-        content = canonical(readback).encode()
-        if observation_path.exists():
-            require(read_bytes(observation_path) == content, "retained_observation_changed")
-        else:
-            observation_path.write_bytes(content)
+        materialize_observation(observation_path, canonical(readback).encode())
         if not task.receipt.exists():
             routes.collect()
         verified_at = gate.clock()
