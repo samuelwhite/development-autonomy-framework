@@ -1,6 +1,7 @@
 """Check the validation-only boundary and durable diagnostic ordering."""
 
 import io
+import subprocess
 import sys
 from contextlib import contextmanager
 from pathlib import Path
@@ -11,6 +12,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 import homeci_disposable_job as native  # noqa: E402
+from live_repository_merge import Routes  # noqa: E402
 
 from daf.contract import Refused  # noqa: E402
 
@@ -88,3 +90,10 @@ def test_exit_and_sanitised_refusal_are_saved_before_ssh_reply(
         native.emit(SimpleNamespace(action="validate"), path, stderr=Interrupted())
     assert native.read_document(path) == persisted
     assert persisted["launcher_account"] == "homeci-daf2-exec"
+
+
+def test_dispatch_reports_a_confirmed_capacity_refusal(monkeypatch):
+    route = Routes.__new__(Routes)
+    monkeypatch.setattr(route, "command", lambda name: subprocess.CompletedProcess([name], 75))
+    with pytest.raises(Refused, match="^homeci_capacity_busy$"):
+        route.dispatch()

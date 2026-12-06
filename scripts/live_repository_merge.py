@@ -231,7 +231,9 @@ class Routes:
         return json.loads(reply.stdout)
 
     def dispatch(self):
-        require(self.command("dispatch").returncode == 0, "dispatch_reply_unavailable")
+        result = self.command("dispatch")
+        require(result.returncode != 75, "homeci_capacity_busy")
+        require(result.returncode == 0, "dispatch_reply_unavailable")
 
     def recover_export(self):
         # The optional route is the existing fixed recover-export command. It cannot start a job.
@@ -343,8 +345,10 @@ def execute(task, routes, *, wait_seconds=30):
             if journal.record("dispatch", reserve):
                 try:
                     routes.dispatch()
-                except Refused:
+                except Refused as error:
                     journal.record("dispatch_interruption", reserve)
+                    if str(error) == "homeci_capacity_busy":
+                        raise
         require(journal.get("dispatch") == reserve, "dispatch_reservation_changed")
         observed = journal.get("observation")
         deadline = time.monotonic() + wait_seconds
