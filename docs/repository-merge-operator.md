@@ -19,6 +19,10 @@ to record a decision. The publisher sends the exact commit over HTTPS
 under a lease for the approved old main. The hook also checks the
 decision, live main, active policy and candidate ref.
 
+The [reusable HomeCI relay runbook](homeci-reusable-disposable-relay.md)
+describes the once-installed routes for independently sealed tasks on the
+disposable documentation repository.
+
 If a dispatch reply is lost, the journal permits only readback of its
 original run. The optional fixed export-recovery route can recover a
 completed native result from that reservation. If a push reply is lost

@@ -66,7 +66,7 @@ def definition(root, manifest, policy):
     return test
 
 
-def run_step(unit, trusted_test, document):
+def run_isolated(unit, arguments, payload):
     properties = {
         "DynamicUser": "yes",
         "PrivateNetwork": "yes",
@@ -94,16 +94,18 @@ def run_step(unit, trusted_test, document):
             unit,
             *(f"--property={name}={value}" for name, value in properties.items()),
             "--",
-            "/usr/bin/python3",
-            "-I",
-            "-B",
-            "-c",
-            trusted_test.decode(),
+            *arguments,
         ],
-        input=document,
+        input=payload,
         capture_output=True,
         timeout=35,
         check=False,
+    )
+
+
+def run_step(unit, trusted_test, document):
+    return run_isolated(
+        unit, ["/usr/bin/python3", "-I", "-B", "-c", trusted_test.decode()], document
     )
 
 
@@ -206,6 +208,17 @@ def signed_export(slot, scope, policy, effective, observer_pem, producer_pem, si
     }
     verify_observation(observation, scope, policy, effective, producer_pem)
     return {"observation": observation, "native_run": record}
+
+
+def export_original(store, export, scope, policy, effective, observer, producer, sign):
+    original = signed_export(
+        store / "attempt-1", scope, policy, effective, observer, producer, sign
+    )
+    try:
+        write_record(export, original, mode=0o444)
+    except FileExistsError:
+        require(read_bytes(export) == canonical(original).encode(), "homeci_export_changed")
+    return original
 
 
 def read_checkout(bundle, policy, proposal, repo):
@@ -321,8 +334,9 @@ def execute(args):
             }
         if args.action == "run":
             test_once(args.store, scope, policy, effective, document, trusted)
-        export = signed_export(
-            args.store / "attempt-1",
+        export = export_original(
+            args.store,
+            args.export,
             scope,
             policy,
             effective,
@@ -330,10 +344,6 @@ def execute(args):
             producer,
             lambda message: local_signer(args.observer_key, message),
         )
-        if args.export.exists():
-            require(read_bytes(args.export) == canonical(export).encode(), "homeci_export_changed")
-        else:
-            write_record(args.export, export, mode=0o444)
         return {"state": "export_ready", "run": export["observation"]["statement"]["run_id"]}
 
 
