@@ -46,6 +46,14 @@ Private CI needs a separately provisioned, expiring fine-grained GitHub token re
 
 Use the [Forge-HomeCI operator procedure](docs/homeci-acceptance.md) for private feed setup, a manually authorised acceptance run and rollback.
 
+Set `DAF_STANDING_RELAY_FILE` to the private standing relay snapshot written by
+the merge operator's optional `--status-file` argument. Mount the snapshot's
+directory read-only so the viewer can see atomic replacements. The HomeCI view
+reads it through the authenticated Mission Control feed, including when the
+GitHub repository list is empty. The snapshot shows the recorded outcome and
+keeps native run and job IDs exact. Leave the approval envelope, receipt files,
+credentials and journal with the operator.
+
 Choose Light, Dark or System from the toolbar. Only the appearance choice is saved in local storage.
 
 Individual Administrator and Viewer accounts are available as a separate opt-in Compose mode. Use the [local accounts rollout](docs/local-accounts-rollout.md) for trusted bootstrap, isolated HTTPS acceptance, persistent state and rollback. The default deployment uses Basic Auth.

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { missionControl } from '../server.mjs';
-import { commit, entry, githubFixture, job, listen, password, run, title, token } from './fixtures.mjs';
+import { commit, entry, githubFixture, job, listen, password, relayLanded, relayTask, run, title, token, updated } from './fixtures.mjs';
 
 const { chromium } = createRequire(new URL('../../desktop/package.json', import.meta.url))('playwright');
 const channel = process.env.DAF_WEB_BROWSER_CHANNEL;
@@ -16,6 +16,53 @@ const launch = () => chromium.launch(channel ? { channel } : {});
 async function noHorizontalOverflow(page) {
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
 }
+
+test('HomeCI shows the pending, refused and landed standing relay outcomes', { timeout: 30_000 }, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'daf-relay-browser-'));
+  const standingRelayFile = join(directory, 'standing-relay.json');
+  const app = missionControl({ repositories: [entry], host: '127.0.0.1', password, standingRelayFile },
+    { fetcher: githubFixture, now: () => Date.parse(updated) });
+  let browser;
+  t.after(async () => {
+    try { await browser?.close(); } finally {
+      try { await app.stop(); } finally { await rm(directory, { recursive: true, force: true }); }
+    }
+  });
+  const write = (item) => writeFile(standingRelayFile, JSON.stringify(item));
+  await write({ ...relayTask, state: 'pending', reason: 'original_homeci_run_not_yet_observed' });
+  const origin = await listen(app);
+  browser = await launch();
+  const page = await browser.newPage({
+    httpCredentials: { username: 'daf', password }, viewport: { width: 1280, height: 810 }, colorScheme: 'light',
+  });
+  page.setDefaultTimeout(6000);
+  await page.goto(`${origin}/#homeci`);
+  const panel = page.getByRole('heading', { name: 'Standing relay' }).locator('..').locator('..');
+  await panel.getByText('Pending', { exact: true }).waitFor();
+  await panel.getByText('Waiting for the original HomeCI run.', { exact: true }).waitFor();
+  assert.equal(await panel.getByText('Receipt verified', { exact: false }).count(), 0);
+
+  await write({ ...relayTask, state: 'refused', reason: 'base_moved' });
+  await page.getByRole('button', { name: 'Refresh view' }).click();
+  await panel.getByText('Refused', { exact: true }).waitFor();
+  await panel.getByText('The protected base moved.', { exact: true }).waitFor();
+
+  await write(relayLanded);
+  await page.getByRole('button', { name: 'Refresh view' }).click();
+  await panel.getByText('Completed', { exact: true }).waitFor();
+  await panel.getByText(`HomeCI run ${relayLanded.run_id} · Attempt 1 · Job ${relayLanded.job_id}`).waitFor();
+  await panel.getByText('Receipt verified · Publication recorded on main', { exact: true }).waitFor();
+  assert.equal(await panel.getByText(relayTask.candidate_sha, { exact: true }).count(), 2);
+  assert.equal(await panel.getByRole('button').count(), 0);
+  assert.equal(await panel.getByRole('link').count(), 0);
+  await noHorizontalOverflow(page);
+  if (output) {
+    await mkdir(output, { recursive: true });
+    await page.screenshot({ path: join(output, 'standing-relay-homeci.png') });
+  }
+  await page.setViewportSize({ width: 390, height: 760 });
+  await noHorizontalOverflow(page);
+});
 
 test('Python pilot retains the interruption through recovery in both views', { timeout: 30_000 }, async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'daf-python-pilot-'));

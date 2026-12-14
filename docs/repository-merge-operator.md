@@ -23,6 +23,16 @@ The [reusable HomeCI relay runbook](homeci-reusable-disposable-relay.md)
 describes the once-installed routes for independently sealed tasks on the
 disposable documentation repository.
 
+Use `--status-file /srv/daf/private/mission-control/standing-relay.json` on the
+operator's `run` command to retain its latest recorded outcome for Mission
+Control. The file contains the repository, candidate, verdict and any verified
+run and publication details. The operator replaces the file atomically with
+mode `0640`. Use a private directory. If the viewer uses a separate identity,
+use a set-group-ID directory with a group shared by the operator and viewer.
+Mount that directory read-only for Mission Control and set
+`DAF_STANDING_RELAY_FILE` to the file's path inside the viewer. Snapshot write
+failures appear on stderr and the operator returns its original verdict.
+
 If a dispatch reply is lost, the journal permits only readback of its
 original run. The optional fixed export-recovery route can recover a
 completed native result from that reservation. If a push reply is lost

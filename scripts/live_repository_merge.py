@@ -40,12 +40,18 @@ def materialize_observation(path, data):
     if path.exists():
         require(read_bytes(path) == data, "retained_observation_changed")
         return
+    write_atomic(path, data)
+
+
+def write_atomic(path, data, *, mode=None):
     temporary = None
     try:
         with NamedTemporaryFile(dir=path.parent, delete=False) as file:
             temporary = Path(file.name)
             file.write(data)
             file.flush()
+            if mode is not None and os.name == "posix":
+                os.fchmod(file.fileno(), mode)
             os.fsync(file.fileno())
         os.replace(temporary, path)
     finally:
@@ -420,6 +426,50 @@ def admit(task, repository, state):
     return decision
 
 
+def standing_relay_status(scope, verdict, *, publication=None):
+    """Project the operator outcome without exporting the journal or receipt."""
+    state = verdict["state"]
+    evidence = verdict if state == "landed" else publication or {}
+    run = {key: str(evidence[key]) for key in ("run_id", "job_id") if key in evidence}
+    if "run_attempt" in evidence:
+        run["run_attempt"] = evidence["run_attempt"]
+    return {
+        "schema_version": 1,
+        "kind": "standing-relay",
+        "repository": scope["repository"],
+        "candidate_sha": scope["candidate"],
+        "state": state,
+        **({"reason": verdict["reason"]} if "reason" in verdict else {}),
+        **({"main": verdict["main"]} if state == "landed" else {}),
+        **run,
+    }
+
+
+def retain_standing_relay_status(path, task, verdict):
+    path = local_path(path)
+    if path.exists():
+        previous = read_document(path)
+        require(
+            isinstance(previous, dict) and previous.get("kind") == "standing-relay",
+            "standing_relay_status_path_occupied",
+        )
+    publication = None
+    if verdict.get("reason") == "publication_not_yet_observed":
+        publication = Journal(task.root).get("publication")["decision"]["homeci_evidence"]
+    item = standing_relay_status(task.scope, verdict, publication=publication)
+    write_atomic(path, canonical(item).encode(), mode=0o640)
+
+
+OPERATOR_ERRORS = (OSError, ValueError, TypeError, KeyError, sqlite3.Error)
+
+
+def refusal(error):
+    return {
+        "state": "refused",
+        "reason": str(error) if isinstance(error, Refused) else "merge_operator_unavailable",
+    }
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action", required=True)
@@ -428,6 +478,7 @@ def main(argv=None):
         action.add_argument("--private", required=True, type=Path)
         action.add_argument("--packet-sha256", required=True)
     run.add_argument("--wait-seconds", type=int, default=30)
+    run.add_argument("--status-file", type=Path, help="write a read-only Mission Control outcome")
     for name in ("repository", "state"):
         server.add_argument("--" + name, required=True, type=Path)
     args = parser.parse_args(argv)
@@ -444,19 +495,25 @@ def main(argv=None):
                     fcntl.flock(advisory, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError as error:
                     raise Refused("merge_operator_busy") from error
-                verdict = execute(
-                    task,
-                    Routes(task.root / "routes.json", task.root),
-                    wait_seconds=args.wait_seconds,
-                )
+                try:
+                    verdict = execute(
+                        task,
+                        Routes(task.root / "routes.json", task.root),
+                        wait_seconds=args.wait_seconds,
+                    )
+                except OPERATOR_ERRORS as error:
+                    verdict = refusal(error)
+                if args.status_file:
+                    try:
+                        retain_standing_relay_status(args.status_file, task, verdict)
+                    except OPERATOR_ERRORS:
+                        print("Standing relay status file could not be written.", file=sys.stderr)
         else:
             verdict = admit(task, args.repository, args.state)
-    except (OSError, ValueError, TypeError, KeyError, sqlite3.Error) as error:
-        reason = str(error) if isinstance(error, Refused) else "merge_operator_unavailable"
-        print(canonical({"state": "refused", "reason": reason}))
-        return 1
+    except OPERATOR_ERRORS as error:
+        verdict = refusal(error)
     print(canonical(verdict))
-    return 2 if verdict.get("state") == "pending" else 0
+    return {"refused": 1, "pending": 2}.get(verdict.get("state"), 0)
 
 
 if __name__ == "__main__":
