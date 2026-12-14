@@ -3,7 +3,7 @@
 const views = {
   dashboard: ['Dashboard', 'Project planning, validation activity and work that needs a closer look.'],
   development: ['Development', 'GitHub planning, pinned proposals and pull request review.'],
-  homeci: ['HomeCI', 'Workflow results, job logs and runner observations from GitHub Actions.'],
+  homeci: ['HomeCI', 'Workflow results, job logs and recorded relay outcomes.'],
 };
 const labels = {
   current: 'Current', stale: 'Stale', blocked: 'Blocked', unconfigured: 'Unconfigured',
@@ -280,10 +280,42 @@ function candidateDetails(run, feed, duplicate) {
     note(reason));
 }
 
-function homeci(projects) {
+function standingRelayEvidence(item) {
+  if (item === undefined) return null;
+  if (item === null) return panel('Standing relay', [note('The recorded outcome is unavailable.')]);
+  const states = {
+    pending: ['queued', 'Pending'],
+    refused: ['blocked', 'Refused'],
+    landed: ['completed', 'Completed'],
+  };
+  const reasons = {
+    original_homeci_run_not_yet_observed: 'Waiting for the original HomeCI run.',
+    publication_not_yet_observed: 'Waiting for readback of the protected ref.',
+    homeci_capacity_busy: 'The HomeCI capacity lock was busy.',
+    base_moved: 'The protected base moved.',
+  };
+  const publication = {
+    landed: 'Publication recorded on main',
+    pending: 'Publication awaiting readback',
+    unrecorded: 'No publication result recorded',
+  };
+  return panel('Standing relay', [
+    element('div', 'row', element('strong', '', item.repository), badge(...states[item.state])),
+    element('p', 'meta', 'Candidate ', element('code', '', item.candidate)),
+    item.run ? meta(`HomeCI run ${item.run}`, `Attempt ${item.attempt}`, `Job ${item.job}`)
+      : meta('No verified HomeCI run recorded'),
+    meta(item.receiptVerified ? 'Receipt verified' : 'Receipt verification unavailable',
+      publication[item.publication]),
+    item.main && element('p', 'meta', 'Recorded main ', element('code', '', item.main)),
+    item.reason && note(reasons[item.reason] ?? item.reason.replaceAll('_', ' ')),
+  ]);
+}
+
+function homeci(projects, standingRelay) {
   const forgeConfigured = projects.some(({ repository, visibility }) =>
     repository === 'samuelwhite/forge-homeci' && visibility === 'private');
   return element('div', 'stack',
+    standingRelayEvidence(standingRelay),
     panel('Runner health', [element('div', 'runner-health', badge('unknown'),
       note('Live runner health is not connected. GitHub jobs show runner identities at the time of the job.'))]),
     !forgeConfigured && panel('Forge HomeCI', [
@@ -387,7 +419,7 @@ function render() {
   connection.textContent = connectionError || (loading ? 'Checking Mission Control…' :
     count === 0 ? 'No GitHub repositories configured.' :
       `${available ? 'GitHub sources checked' : 'GitHub data unavailable'} · ${timestamp(snapshot.reviewedAt)}`);
-  if (!snapshot || !count) {
+  if (!snapshot || (!count && !(active === 'homeci' && snapshot.standingRelay !== undefined))) {
     content.replaceChildren(...(active === 'development' ? [development([])] : []));
     return;
   }
@@ -396,7 +428,7 @@ function render() {
   const targets = focused ? [...content.querySelectorAll('a, summary')] : [];
   const focusKey = (item) => item.href || item.parentElement.dataset.run;
   const occurrence = focused && targets.filter((item) => focusKey(item) === focusKey(focused)).indexOf(focused);
-  const view = ({ dashboard, development, homeci })[active](snapshot.projects);
+  const view = ({ dashboard, development, homeci })[active](snapshot.projects, snapshot.standingRelay);
   if (active !== 'dashboard') {
     const pilot = documentPilot(snapshot.documentPilot);
     if (pilot) view.prepend(pilot);

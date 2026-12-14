@@ -52,7 +52,7 @@ function readSecret(path) {
   return path ? readFileSync(path, 'utf8').trim() : '';
 }
 
-export function assertViewerAuthentication({ repositories, host, password, authMode, authDirectory, publicOrigin, pilotFile }) {
+export function assertViewerAuthentication({ repositories, host, password, authMode, authDirectory, publicOrigin, pilotFile, standingRelayFile }) {
   if (authMode === 'accounts') {
     const origin = typeof publicOrigin === 'string' && URL.parse(publicOrigin);
     if (!authDirectory || !origin || origin.origin !== publicOrigin ||
@@ -62,7 +62,8 @@ export function assertViewerAuthentication({ repositories, host, password, authM
     }
     return;
   }
-  if (!password && (pilotFile || host === '0.0.0.0' || repositories.some((entry) => entry.visibility === 'private'))) {
+  if (!password && (pilotFile || standingRelayFile || host === '0.0.0.0' ||
+      repositories.some((entry) => entry.visibility === 'private'))) {
     throw Error('External listeners and private sources require viewer authentication');
   }
 }
@@ -84,7 +85,7 @@ export function loadConfig(env = process.env) {
   }
   const config = { repositories, token, password, host, port, authMode,
     authDirectory: env.DAF_AUTH_STATE_DIR, publicOrigin: env.DAF_PUBLIC_ORIGIN,
-    pilotFile: env.DAF_DOCUMENT_PILOT_FILE };
+    pilotFile: env.DAF_DOCUMENT_PILOT_FILE, standingRelayFile: env.DAF_STANDING_RELAY_FILE };
   assertViewerAuthentication(config);
   return config;
 }

@@ -1,7 +1,6 @@
-import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
 import { SHA } from './config.mjs';
+import { readLocalEvidence } from './local-evidence.mjs';
 
-const limit = 8192;
 const atom = /^[a-zA-Z0-9_.-]{1,120}$/;
 const document = /^docs\/(?:[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\/)*[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\.md$/;
 const python = /^src\/(?:[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\/)*[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\.py$/;
@@ -37,15 +36,7 @@ function pythonHistory(items) {
 }
 
 export function readDocumentPilot(path, repositories) {
-  if (!path) return undefined;
-  let descriptor;
-  try {
-    descriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    if (!fstatSync(descriptor).isFile()) return null;
-    const bytes = Buffer.alloc(limit + 1);
-    const size = readSync(descriptor, bytes);
-    if (!size || size > limit) return null;
-    const item = JSON.parse(bytes.subarray(0, size).toString('utf8'));
+  return readLocalEvidence(path, (item) => {
     const codeRehearsal = item?.kind === 'code-rehearsal';
     const pythonPilot = item?.kind === 'python-pilot';
     const simulated = codeRehearsal || item?.kind === 'document-rehearsal';
@@ -78,9 +69,5 @@ export function readDocumentPilot(path, repositories) {
       conclusion: attempt && conclusions.includes(item.conclusion) ? item.conclusion : null,
       ...(latest && { ...latest, history, state: { accepted: 'review', pending: 'running', blocked: 'blocked' }[latest.state] }),
     };
-  } catch {
-    return null;
-  } finally {
-    if (descriptor !== undefined) closeSync(descriptor);
-  }
+  });
 }

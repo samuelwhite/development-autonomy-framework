@@ -10,11 +10,62 @@ import { fileURLToPath } from 'node:url';
 import { loadConfig, validateRepositories } from '../config.mjs';
 import { createFeed } from '../feed.mjs';
 import { missionControl } from '../server.mjs';
-import { baseline, commit, entry, file, githubFixture, job, listen, password, plan, run, title, token } from './fixtures.mjs';
+import { baseline, commit, entry, file, githubFixture, job, listen, password, plan, relayLanded, relayTask, run, title, token } from './fixtures.mjs';
 
 const config = (repositories = [entry]) => ({ repositories: validateRepositories(repositories) });
 const signal = () => new AbortController().signal;
 const authorization = `Basic ${Buffer.from(`daf:${password}`).toString('base64')}`;
+
+test('the standing relay feed is authenticated and exposes only recorded outcome fields', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'daf-standing-relay-'));
+  const standingRelayFile = join(dir, 'standing-relay.json');
+  const settings = { ...config([]), host: '127.0.0.1', standingRelayFile };
+  assert.throws(() => loadConfig({ DAF_STANDING_RELAY_FILE: standingRelayFile }), /viewer authentication/);
+  assert.throws(() => missionControl(settings), /viewer authentication/);
+  const app = missionControl({ ...settings, password }, { fetcher: () => assert.fail('Standing relay reads only local evidence') });
+  t.after(async () => {
+    await app.stop();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const endpoint = (await listen(app)) + '/api/mission-control';
+  const snapshot = async () => {
+    const response = await fetch(endpoint, { headers: { authorization } });
+    assert.equal(response.status, 200);
+    return (await response.json()).standingRelay;
+  };
+  assert.equal((await fetch(endpoint)).status, 401);
+  assert.equal((await fetch(endpoint, { method: 'POST', headers: { authorization } })).status, 405);
+  assert.equal(await snapshot(), null);
+
+  async function write(item) {
+    await writeFile(standingRelayFile, JSON.stringify(item));
+    return snapshot();
+  }
+  const pending = await write({ ...relayTask, state: 'pending', reason: 'original_homeci_run_not_yet_observed' });
+  assert.equal(pending.state, 'pending');
+  assert.equal(pending.run, null);
+  assert.equal(pending.receiptVerified, false);
+  assert.equal(pending.publication, 'unrecorded');
+  const refused = await write({ ...relayTask, state: 'refused', reason: 'base_moved' });
+  assert.equal(refused.state, 'refused');
+  assert.equal(refused.publication, 'unrecorded');
+
+  const { main, ...awaiting } = relayLanded;
+  const accepted = await write({ ...awaiting, state: 'pending', reason: 'publication_not_yet_observed' });
+  assert.equal(accepted.receiptVerified, true);
+  assert.equal(accepted.publication, 'pending');
+  assert.equal(accepted.main, null);
+  assert.deepEqual(await write({ ...relayLanded, privateEvidence: 'secret', job_url: 'https://example.invalid' }), {
+    repository: relayTask.repository, candidate: relayTask.candidate_sha, state: 'landed', reason: null,
+    run: relayLanded.run_id, attempt: 1, job: relayLanded.job_id, receiptVerified: true,
+    publication: 'landed', main,
+  });
+  for (const bad of [
+    { ...relayLanded, main: baseline }, { ...relayLanded, run_attempt: 2 },
+    { ...relayLanded, job_id: Number(relayLanded.job_id) },
+    { ...relayTask, state: 'refused', reason: 'base_moved', main },
+  ]) assert.equal(await write(bad), null);
+});
 
 test('operator allowlist rejects URL, traversal, aliases, mutable refs and invalid configuration', async (t) => {
   for (const repository of ['https://github.com/example/project', 'owner/..', 'a/b%2f..', 'a/b?x=1', 'a/b/c']) {

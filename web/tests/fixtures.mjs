@@ -8,6 +8,15 @@ export const entry = { repository, visibility: 'public', planning: true,
 export const password = 'test-only-viewer-password-1234';
 export const token = 'test_only_git_token';
 
+export const relayTask = {
+  schema_version: 1, kind: 'standing-relay', repository: 'example-mirror',
+  candidate_sha: 'ab'.repeat(20),
+};
+export const relayLanded = {
+  ...relayTask, state: 'landed', main: relayTask.candidate_sha,
+  run_id: '123456789012345678', run_attempt: 1, job_id: '987654321012345678',
+};
+
 export const run = { id: 123, run_attempt: 2, workflow_id: 789, path: '.github/workflows/ci.yml',
   name: 'Release checks', head_sha: commit, status: 'completed', conclusion: 'failure',
   updated_at: updated, head_branch: 'main', html_url: 'javascript:alert(1)' };

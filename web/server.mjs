@@ -6,6 +6,7 @@ import { accountHttp } from './account-http.mjs';
 import { assertViewerAuthentication, loadConfig } from './config.mjs';
 import { readDocumentPilot } from './document-pilot.mjs';
 import { createFeed } from './feed.mjs';
+import { readStandingRelay } from './standing-relay.mjs';
 
 const assets = new Map([
   ['/', ['text/html; charset=utf-8', 'index.html']],
@@ -84,6 +85,7 @@ export function missionControl(config, options = {}) {
           const json = request.method === 'HEAD' ? '' : JSON.stringify({
             ...await feed(),
             documentPilot: readDocumentPilot(config.pilotFile, config.repositories),
+            standingRelay: readStandingRelay(config.standingRelayFile),
           });
           return send(200, 'application/json; charset=utf-8', json);
         } catch {
