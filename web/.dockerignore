@@ -5,6 +5,8 @@
 !feed.mjs
 !server.mjs
 !document-pilot.mjs
+!local-evidence.mjs
+!standing-relay.mjs
 !accounts.mjs
 !account-http.mjs
 !bootstrap.mjs
